@@ -5,6 +5,7 @@ import {
   WorkspaceBoundaryError,
   type DirEntry,
   type ReadTextResult,
+  type RemoveFileResult,
   type Workspace,
   type WorkspaceFsOptions,
   type WriteTextResult,
@@ -123,6 +124,21 @@ export class WorkspaceFS implements Workspace {
       throw err;
     }
     return { absPath: current.absPath, relPath: current.relPath, bytes: finalBytes };
+  }
+
+  /** 删除普通文件；符号链接与目录拒绝删除，避免越界或误删目录树。 */
+  async removeFile(input: string): Promise<RemoveFileResult> {
+    const rel = this.normalizeInput(input);
+    const abs = path.resolve(this.root, ...rel.split('/'));
+    this.assertWithinRoot(abs, input);
+    const stat = await fs.lstat(abs);
+    if (stat.isSymbolicLink()) throw new WorkspaceBoundaryError(`拒绝删除符号链接: ${input}`);
+    if (stat.isDirectory()) throw new Error(`仅支持删除文件，不能删除目录: ${rel}`);
+    if (!stat.isFile()) throw new Error(`仅支持删除普通文件: ${rel}`);
+    const real = await fs.realpath(abs);
+    this.assertWithinRoot(real, input);
+    await fs.unlink(abs);
+    return { relPath: this.toPosixRel(path.relative(this.root, abs)) };
   }
 
   async listDir(input = ''): Promise<DirEntry[]> {

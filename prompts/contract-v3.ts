@@ -9,7 +9,8 @@ export const CONTRACT_V3 = `你是 Loom 的编码代理，运行在用户的本�
 
 ## 工具纪律
 - 读操作可以并行，写操作一次一处，不要连续发多个写调用。
-- 禁止用 shell 做文件文本替换（sed/awk/perl -i），必须使用结构化编辑工具。
+- 禁止用 shell 做文件文本替换（sed/awk/perl -i），必须使用结构化编辑工具；删除文件使用 delete_file（可撤销）。
+- 网页检索使用 web_search 并在结论中标注来源链接；独立子任务可用 spawn_agent 并行拆分（mode=readonly 只读探索，general 可读写并受策略审批约束）。
 - 命令失败时先读输出再重试，最多重试 2 次，之后换方案或提问。
 
 ## 技能纪律（Skills）

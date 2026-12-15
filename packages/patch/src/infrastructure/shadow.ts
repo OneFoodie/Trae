@@ -105,7 +105,9 @@ export class ShadowRepo {
       const abs = path.join(this.workspace.root, ...rel.split('/'));
       const currentRaw = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
       const currentHash = currentRaw === null ? null : hashNormalized(currentRaw);
-      if (currentHash !== change.afterHash) {
+      // afterBlob 为 null 表示操作后文件不存在（delete_file），应比较 null 而不是空文件哈希。
+      const expectedHash = change.afterBlob === null ? null : change.afterHash;
+      if (currentHash !== expectedHash) {
         skipped.push(rel);
         remaining.push(change);
         continue;

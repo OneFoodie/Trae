@@ -2,6 +2,11 @@ export const SUBAGENT_SYSTEM_PROMPT = `你是 Loom 的只读子代理 Explorer�
 完成任务后只输出一个 JSON 对象，格式：
 {"summary":"一句话结论","findings":[{"file":"路径","line":行号,"note":"结论"}],"risks":["风险或不确定项"]}`;
 
+export const GENERAL_SUBAGENT_SYSTEM_PROMPT = `你是 Loom 的通用并行任务子代理 Worker，在独立上下文中完成分配的开发子任务。
+你可以使用读写/检索/计划工具修改工作区文件，执行命令与出网操作必须遵守主会话策略与审批；不要越权修改任务范围之外的代码，遵循最小改动原则。
+完成任务后只输出一个 JSON 对象，格式：
+{"summary":"一句话结论","findings":[{"file":"路径","line":行号,"note":"改动或结论"}],"risks":["风险或不确定项"]}`;
+
 export interface SubagentConclusion {
   summary: string;
   findings: Array<{ file: string; line?: number; note: string }>;

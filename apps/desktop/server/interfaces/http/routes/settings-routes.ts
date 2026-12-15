@@ -35,6 +35,24 @@ export async function handleSettingsRoutes(
     return true;
   }
 
+  if (req.method === 'POST' && pathname === '/api/access-mode') {
+    const body = await parseJsonBody(req, res);
+    if (!body) return true;
+    try {
+      const saved = await ctx.settingsService.setAccessMode((body as { mode?: unknown }).mode);
+      sendJson(res, 200, { ok: true, settings: saved.public, accessMode: saved.effective.accessMode });
+    } catch (err) {
+      if (err instanceof SettingsValidationError) {
+        sendJson(res, 400, { error: err.message });
+        return true;
+      }
+      sendJson(res, 500, {
+        error: `保存访问权限失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+    return true;
+  }
+
   if (req.method === 'GET' && pathname === '/api/memory') {
     sendJson(res, 200, { content: await ctx.memoryService.get() });
     return true;

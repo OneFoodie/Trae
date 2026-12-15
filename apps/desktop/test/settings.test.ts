@@ -137,6 +137,32 @@ test('resolveSettings：默认值、环境变量与设置文件优先级', () =>
   assert.equal('embeddingApiKey' in publicView, false);
 });
 
+test('访问权限模式：默认 manual、环境变量回退、校验保存与快捷切换', async () => {
+  assert.equal(resolveSettings({}, {}).accessMode, 'manual');
+  assert.equal(resolveSettings({}, { LOOM_ACCESS_MODE: 'full' }).accessMode, 'full');
+  assert.equal(resolveSettings({ accessMode: 'auto' }, { LOOM_ACCESS_MODE: 'full' }).accessMode, 'auto');
+
+  await withTempDir(async (root) => {
+    const file = path.join(root, 'settings.json');
+    const changes: string[] = [];
+    const service = new SettingsService(new FileSettingsRepository(file), {}, (effective) => {
+      changes.push(effective.accessMode);
+    });
+    const saved = await service.setAccessMode('full');
+    assert.equal(saved.public.accessMode, 'full');
+    assert.deepEqual(changes, ['full']);
+    assert.equal((await service.getPublicSettings()).accessMode, 'full');
+    await assert.rejects(() => service.setAccessMode('invalid'), /manual \/ auto \/ full/);
+
+    const viaSave = await saveSettings(file, validBody({ accessMode: 'auto' }), {});
+    assert.equal(viaSave.public.accessMode, 'auto');
+    await assert.rejects(
+      () => saveSettings(file, validBody({ accessMode: 'root' }), {}),
+      SettingsValidationError,
+    );
+  });
+});
+
 test('saveSettings：mcpServers 校验、持久化与非法配置拒绝', async () => {
   await withTempDir(async (root) => {
     const file = path.join(root, 'settings.json');

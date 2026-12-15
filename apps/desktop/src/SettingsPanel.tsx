@@ -24,6 +24,13 @@ import { DEFAULT_AGENTS, type AgentProfile } from '../shared/agent-profiles';
 type ProviderKind = 'mock' | 'openai';
 type KeyField = 'modelApiKey' | 'summaryApiKey' | 'embeddingApiKey';
 type KeySource = 'settings' | 'env' | 'fallback' | null;
+type AccessMode = 'manual' | 'auto' | 'full';
+
+const ACCESS_MODE_OPTIONS: Array<{ mode: AccessMode; label: string; description: string }> = [
+  { mode: 'manual', label: '手动审批', description: '重要操作由你确认' },
+  { mode: 'auto', label: '自动审批', description: '由 AI 审核，必要时再询问你' },
+  { mode: 'full', label: '完全访问', description: '不经审批，直接在本机运行' },
+];
 
 interface KeyStatus {
   configured: boolean;
@@ -44,6 +51,7 @@ interface PublicSettings {
   mcpServers: unknown[];
   agents: AgentProfile[];
   defaultAgent: string;
+  accessMode: AccessMode;
   keyStatuses: Record<KeyField, KeyStatus>;
 }
 
@@ -67,6 +75,7 @@ function defaultSettings(): PublicSettings {
     mcpServers: [],
     agents: DEFAULT_AGENTS.map((agent) => ({ ...agent })),
     defaultAgent: DEFAULT_AGENTS[0]!.id,
+    accessMode: 'manual',
     keyStatuses: {
       modelApiKey: { configured: false, source: null },
       summaryApiKey: { configured: false, source: null },
@@ -140,6 +149,10 @@ function normalizeSettings(raw: unknown): PublicSettings {
     mcpServers: Array.isArray(record.mcpServers) ? record.mcpServers : [],
     agents,
     defaultAgent,
+    accessMode:
+      record.accessMode === 'auto' || record.accessMode === 'full'
+        ? record.accessMode
+        : 'manual',
     keyStatuses: normalizeKeyStatuses(record.keyStatuses),
   };
 }
@@ -156,6 +169,7 @@ function formFromSettings(settings: PublicSettings): FormState {
     embeddingBaseUrl: settings.embeddingBaseUrl,
     embeddingModel: settings.embeddingModel,
     terminalShell: settings.terminalShell,
+    accessMode: settings.accessMode,
   };
 }
 
@@ -704,6 +718,37 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
                     ＋ 新增智能体
                   </button>
                   <span className="settings-note">可自定义名称、说明与附加指令</span>
+                </div>
+              </section>
+
+              <section className="settings-section">
+                <div className="settings-section-title">访问权限</div>
+                <div className="settings-note">
+                  控制 Agent 对需要审批操作的处理方式；也可以在输入区左下角快捷切换，保存后立即生效。
+                </div>
+                <div className="access-settings-options">
+                  {ACCESS_MODE_OPTIONS.map((option) => {
+                    const selected = form.accessMode === option.mode;
+                    return (
+                      <button
+                        key={option.mode}
+                        type="button"
+                        className={`access-setting-option access-option-${option.mode} ${selected ? 'selected' : ''}`}
+                        onClick={() => updateField('accessMode', option.mode)}
+                        aria-pressed={selected}
+                      >
+                        <span className="access-option-text">
+                          <strong>{option.label}</strong>
+                          <span>{option.description}</span>
+                        </span>
+                        {selected && (
+                          <span className="access-option-check">
+                            <Icon name="check" size={14} />
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </section>
 

@@ -149,7 +149,7 @@ function buildTodoMessage(todo: readonly TodoItem[] | undefined): ModelMessage |
   return { role: 'system', content: `${TODO_PREFIX}\n${lines.join('\n')}` };
 }
 
-const MAX_SKILLS = 40;
+const MAX_SKILLS = 120;
 const MAX_SKILL_DESC_CHARS = 180;
 
 function buildSkillsMessage(skills: readonly ContextSkill[] | undefined): ModelMessage | undefined {

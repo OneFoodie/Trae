@@ -20,13 +20,15 @@ import {
   FileCheckpointStore,
   createSearchStack,
   createStructuredSummarizer,
+  defaultGlobalSkillRoots,
   type ApprovalHandler,
   type ApprovalResult,
+  type ApprovalReviewer,
   type AskUserHandler,
   type RunTaskResult,
 } from '@loom/runtime';
 import { probeSandboxCapabilities } from '@loom/sandbox';
-import type { ModelProvider, ProviderStatus } from '@loom/protocol';
+import type { AccessMode, ModelProvider, ProviderStatus } from '@loom/protocol';
 import { buildGovernanceReport } from './domain/governance.ts';
 import { resolveSettings, type EffectiveSettings } from './domain/settings.ts';
 import { deriveSessionTitle, reconstructHistory, type SessionMeta } from './domain/sessions.ts';
@@ -227,9 +229,13 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       path.join(os.homedir(), '.loom', 'workspaces.json'),
   );
   const effectiveSettings = resolveSettings(await loadSettingsFile(settingsPath), process.env);
+  let currentAccessMode: AccessMode = effectiveSettings.accessMode;
   const settingsService = new SettingsService(
     new FileSettingsRepository(settingsPath),
     process.env,
+    (effective) => {
+      currentAccessMode = effective.accessMode;
+    },
   );
   const builtProvider = options.provider
     ? {
@@ -263,6 +269,49 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
         onError: (err) =>
           console.error('[ui][critic] 调用失败，跳过审阅:', err instanceof Error ? err.message : err),
       })
+    : undefined;
+  const APPROVAL_REVIEW_PROMPT = `你是 Loom 的审批风险审阅器。根据工具名、命令/参数与策略原因判断该操作是否可以自动批准。
+只输出合法 JSON：{"decision":"approve|ask|deny","reason":"一句话理由"}
+- 只读/低风险、可撤销、范围明确的操作可以 approve；
+- 破坏性高、涉及删除/推送/系统配置/敏感数据或范围不清的操作返回 ask（交用户确认）或 deny；
+- 不确定时返回 ask，不要臆测。`;
+  const reviewApproval: ApprovalReviewer | undefined = completionClient
+    ? async (request) => {
+        try {
+          const result = await completionClient.complete({
+            messages: [
+              { role: 'system', content: APPROVAL_REVIEW_PROMPT },
+              {
+                role: 'user',
+                content: JSON.stringify({
+                  tool: request.tool,
+                  command: request.command,
+                  reason: request.reason,
+                  input: request.input,
+                }).slice(0, 4000),
+              },
+            ],
+          });
+          const raw = result.text
+            .trim()
+            .replace(/^```(?:json)?\s*/i, '')
+            .replace(/\s*```$/i, '');
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            return 'ask';
+          }
+          const decision =
+            parsed !== null && typeof parsed === 'object'
+              ? (parsed as { decision?: unknown }).decision
+              : undefined;
+          return decision === 'approve' || decision === 'deny' ? decision : 'ask';
+        } catch (err) {
+          console.error('[ui][approval-review] AI 审核失败，回退人工审批:', err instanceof Error ? err.message : err);
+          return 'ask';
+        }
+      }
     : undefined;
   const summarizer: StructuredSummarizer | undefined = completionClient
     ? createStructuredSummarizer(completionClient, {
@@ -473,6 +522,9 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
         : {}),
       embeddingProvider: currentScope.searchStack.embeddingProvider,
       vectorStore: currentScope.searchStack.vectorStore,
+      globalSkillRoots: defaultGlobalSkillRoots(),
+      getAccessMode: () => currentAccessMode,
+      ...(reviewApproval ? { reviewApproval } : {}),
     });
   };
 

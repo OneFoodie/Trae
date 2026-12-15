@@ -90,7 +90,7 @@ test('spawn_agent：只读子代理返回结构化结论并回灌主代理', asy
       if (!hasTool) {
         return {
           toolCalls: [
-            { callId: 's1', tool: 'spawn_agent', input: { task: '定位密码校验函数', paths: ['src'] } },
+            { callId: 's1', tool: 'spawn_agent', input: { task: '定位密码校验函数', paths: ['src'], mode: 'readonly' } },
           ],
         };
       }
@@ -126,8 +126,8 @@ test('spawn_agent：同一步多个子代理并行执行', async () => {
       if (!hasTool) {
         return {
           toolCalls: [
-            { callId: 'p1', tool: 'spawn_agent', input: { task: '模块A' } },
-            { callId: 'p2', tool: 'spawn_agent', input: { task: '模块B' } },
+            { callId: 'p1', tool: 'spawn_agent', input: { task: '模块A', mode: 'readonly' } },
+            { callId: 'p2', tool: 'spawn_agent', input: { task: '模块B', mode: 'readonly' } },
           ],
         };
       }
@@ -141,6 +141,57 @@ test('spawn_agent：同一步多个子代理并行执行', async () => {
     const summaries = results.map((e) => (e.type === 'tool.result' ? e.data.summary : ''));
     assert.ok(summaries.some((s) => s.includes('模块A')));
     assert.ok(summaries.some((s) => s.includes('模块B')));
+  });
+});
+
+test('spawn_agent：general 模式通用任务代理可修改文件并返回结论', async () => {
+  await withRepo(async (root) => {
+    const demoFile = path.join(root, 'src', 'demo.ts');
+    let subExecutedEdit = false;
+    const provider = new MockModelProvider((req) => {
+      const isSub = (req.messages[0]?.content ?? '').includes('通用并行任务子代理');
+      if (isSub) {
+        const toolMsg = req.messages.find((m) => m.role === 'tool');
+        if (!toolMsg) {
+          return {
+            thinking: '子任务：把 answer 改为 99。使用 edit_file。',
+            toolCalls: [
+              {
+                callId: 'edit-1',
+                tool: 'edit_file',
+                input: { path: 'src/demo.ts', old_string: 'return 42;', new_string: 'return 99;' },
+              },
+            ],
+          };
+        }
+        subExecutedEdit = toolMsg.content.includes('"ok":true');
+        return {
+          text: JSON.stringify({
+            summary: '已将 demo.ts 的返回值改为 99',
+            findings: [{ file: 'src/demo.ts', line: 2, note: '改为 99' }],
+            risks: [],
+          }),
+          stopReason: 'end_turn',
+        };
+      }
+      const hasTool = req.messages.some((m) => m.role === 'tool');
+      if (!hasTool) {
+        return {
+          toolCalls: [
+            { callId: 's1', tool: 'spawn_agent', input: { task: '把 src/demo.ts 的返回值改为 99' } },
+          ],
+        };
+      }
+      return { text: '已完成修改', stopReason: 'end_turn' };
+    });
+    const runtime = new AgentRuntime({ workspaceRoot: root, provider });
+    const result = await runtime.runTask('把 answer 改为 99');
+    assert.equal(result.outcome, 'completed');
+    assert.equal(result.text, '已完成修改');
+    assert.equal(subExecutedEdit, true);
+    assert.match(await fs.readFile(demoFile, 'utf8'), /return 99;/);
+    const toolResult = runtime.events.find((e) => e.type === 'tool.result');
+    assert.match(toolResult?.type === 'tool.result' ? toolResult.data.summary : '', /改为 99/);
   });
 });
 
@@ -172,7 +223,7 @@ test('spawn_agent：子代理尝试写操作被拒绝且文件不变', async () 
       }
       const hasTool = req.messages.some((m) => m.role === 'tool');
       if (!hasTool) {
-        return { toolCalls: [{ callId: 's1', tool: 'spawn_agent', input: { task: '改代码' } }] };
+        return { toolCalls: [{ callId: 's1', tool: 'spawn_agent', input: { task: '改代码', mode: 'readonly' } }] };
       }
       return { text: '完成', stopReason: 'end_turn' };
     });

@@ -76,8 +76,9 @@ fn is_bridge_ready(port: u16) -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    // 使用免鉴权的状态接口探测，避免启用本地账号后 /api/state 返回 401 导致误判桥接未就绪。
     if stream
-        .write_all(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /api/auth/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .is_err()
     {
         return false;

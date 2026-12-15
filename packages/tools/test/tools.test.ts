@@ -20,6 +20,7 @@ import {
   parseFetchAllowlist,
   validateFetchUrl,
 } from '../src/application/builtin/fetch-url.ts';
+import { parseWebSearchResults } from '../src/application/builtin/web-search.ts';
 
 async function setup(fn: (ctx: ToolContext, root: string) => Promise<void>): Promise<void> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'loom-tools-'));
@@ -56,7 +57,7 @@ test('registry 按注册顺序输出 tools 并校验 schema', () => {
   const registry = createBuiltinRegistry();
   assert.deepEqual(
     registry.all().map((t) => t.name),
-    ['read_file', 'list_dir', 'grep', 'run_command', 'task_todo', 'read_artifact', 'edit_file', 'apply_patch', 'search_code', 'spawn_agent', 'glob', 'write_file', 'ask_user', 'fetch_url', 'tool_search', 'mcp_call', 'skill'],
+    ['read_file', 'list_dir', 'grep', 'run_command', 'task_todo', 'read_artifact', 'edit_file', 'apply_patch', 'search_code', 'spawn_agent', 'glob', 'write_file', 'ask_user', 'fetch_url', 'tool_search', 'mcp_call', 'skill', 'delete_file', 'web_search'],
   );
   const missing = registry.validate('read_file', {});
   assert.equal(missing.ok, false);
@@ -218,7 +219,7 @@ test('apply_patch 工具批量应用 unified diff', async () => {
   });
 });
 
-test('write_file 新建文件、拒绝覆盖与语法错误、可撤销删除', async () => {
+test('write_file 新建与覆盖写入、语法错误与可撤销', async () => {
   await setup(async (ctx) => {
     const registry = createBuiltinRegistry();
     const patch = new PatchEngine(ctx.workspace, { denyPaths: (p) => p.endsWith('.env') });
@@ -232,13 +233,23 @@ test('write_file 新建文件、拒绝覆盖与语法错误、可撤销删除', 
     assert.equal(ok.changes?.length, 1);
     assert.match((await ctx.workspace.readText('src/new.ts')).text, /return 42;/);
 
-    const exists = await registry.execute(
+    const overwrite = await registry.execute(
       'write_file',
       { path: 'src/new.ts', content: 'export const x = 1;\n' },
-      { ...ctx, patch },
+      { ...ctx, patch, toolCallId: 'w2' },
     );
-    assert.equal(exists.ok, false);
-    assert.match(exists.summary, /已存在/);
+    assert.equal(overwrite.ok, true);
+    assert.match(overwrite.summary, /写入 src\/new\.ts/);
+    assert.equal(overwrite.changes?.length, 1);
+    assert.equal((await ctx.workspace.readText('src/new.ts')).text, 'export const x = 1;\n');
+
+    const unchanged = await registry.execute(
+      'write_file',
+      { path: 'src/new.ts', content: 'export const x = 1;\n' },
+      { ...ctx, patch, toolCallId: 'w3' },
+    );
+    assert.equal(unchanged.ok, true);
+    assert.match(unchanged.summary, /内容未变化/);
 
     const bad = await registry.execute(
       'write_file',
@@ -256,9 +267,90 @@ test('write_file 新建文件、拒绝覆盖与语法错误、可撤销删除', 
     );
     assert.equal(secret.ok, false);
 
+    // 撤销覆盖：恢复覆盖前内容；再撤销新建：删除文件。
+    const undoneOverwrite = patch.undoLast();
+    assert.deepEqual(undoneOverwrite.restored, ['src/new.ts']);
+    assert.match((await ctx.workspace.readText('src/new.ts')).text, /return 42;/);
     const undone = patch.undoLast();
     assert.deepEqual(undone.restored, ['src/new.ts']);
     assert.equal(await ctx.workspace.resolveExisting('src/new.ts').then(() => true).catch(() => false), false);
+  });
+});
+
+test('delete_file 删除普通文件、拒绝敏感文件与目录，并支持撤销恢复', async () => {
+  await setup(async (ctx, root) => {
+    const registry = createBuiltinRegistry();
+    const patch = new PatchEngine(ctx.workspace, { denyPaths: (p) => p.endsWith('.env') });
+    const ok = await registry.execute('delete_file', { path: 'src/other.ts' }, { ...ctx, patch, toolCallId: 'd1' });
+    assert.equal(ok.ok, true);
+    assert.match(ok.summary, /删除 src\/other\.ts/);
+    assert.equal(ok.changes?.length, 1);
+    assert.equal(await ctx.workspace.resolveExisting('src/other.ts').then(() => true).catch(() => false), false);
+
+    const restored = patch.undoLast();
+    assert.deepEqual(restored.restored, ['src/other.ts']);
+    assert.match((await ctx.workspace.readText('src/other.ts')).text, /export const x = 1;/);
+
+    const secret = await registry.execute('delete_file', { path: '.env' }, { ...ctx, patch });
+    assert.equal(secret.ok, false);
+    assert.match(secret.summary, /敏感文件/);
+
+    const dir = await registry.execute('delete_file', { path: 'src' }, { ...ctx, patch });
+    assert.equal(dir.ok, false);
+    assert.match(dir.summary, /仅支持删除文件|目录/);
+
+    const missing = await registry.execute('delete_file', { path: 'src/none.ts' }, { ...ctx, patch });
+    assert.equal(missing.ok, false);
+    assert.equal(root.length > 0, true);
+  });
+});
+
+test('web_search 解析搜索结果并校验地址/端点安全', async () => {
+  const html = [
+    '<html><body><ol>',
+    '<li class="b_algo"><h2><a href="https://example.com/docs">Example Docs</a></h2><p>First snippet</p></li>',
+    '<li class="b_algo"><h2><a href="https://example.org/guide">Guide Page</a></h2><p>Second snippet</p></li>',
+    '</ol></body></html>',
+  ].join('');
+  const parsed = parseWebSearchResults(html, 5);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0]?.title, 'Example Docs');
+  assert.equal(parsed[0]?.url, 'https://example.com/docs');
+  assert.match(parsed[0]?.snippet ?? '', /First snippet/);
+
+  const ddg = parseWebSearchResults(
+    '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.net%2Fa">Net Result</a><a class="result__snippet">Net snippet</a>',
+    5,
+  );
+  assert.equal(ddg[0]?.url, 'https://example.net/a');
+
+  await setup(async (ctx) => {
+    const registry = createBuiltinRegistry();
+    let requested = '';
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      requested = String(input);
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    }) as typeof fetch;
+    const ok = await registry.execute(
+      'web_search',
+      { query: 'loom docs', limit: 2 },
+      { ...ctx, fetch: fetchImpl, toolCallId: 'ws1' },
+    );
+    assert.equal(ok.ok, true);
+    assert.match(requested, /q=loom%20docs/);
+    assert.match(ok.summary, /找到 2 条结果/);
+    const text = ok.content[0]?.type === 'text' ? ok.content[0].text : '';
+    assert.match(text, /\[Example Docs\]\(https:\/\/example\.com\/docs\)/);
+    assert.match(text, /First snippet/);
+
+    const empty = await registry.execute('web_search', { query: '' }, { ...ctx, fetch: fetchImpl });
+    assert.equal(empty.ok, false);
+    const blocked = await registry.execute(
+      'web_search',
+      { query: 'x' },
+      { ...ctx, fetch: fetchImpl },
+    );
+    assert.equal(blocked.ok, true);
   });
 });
 
@@ -383,6 +475,8 @@ test('渐进披露：常驻工具不含长尾，tool_search 激活后下一轮�
   assert.ok(defaultNames.includes('tool_search'));
   assert.ok(defaultNames.includes('skill'));
   assert.equal(defaultNames.includes('glob'), false);
+  assert.equal(defaultNames.includes('delete_file'), false);
+  assert.equal(defaultNames.includes('web_search'), false);
   assert.equal(defaultNames.includes('fetch_url'), false);
   const toolSearchSpec = defaultSpecs.find((spec) => spec.name === 'tool_search')!;
   assert.match(toolSearchSpec.description, /长尾工具[\s\S]*- glob:/);

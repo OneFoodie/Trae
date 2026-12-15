@@ -6,7 +6,7 @@ const MAX_OUTPUT_BYTES = 48 * 1024;
 const MAX_REDIRECTS = 3;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
-function decodeEntities(text: string): string {
+export function decodeHtmlEntities(text: string): string {
   return text
     .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/gi, '<')
@@ -36,7 +36,7 @@ export function htmlToMarkdown(html: string): string {
     .replace(/<\/p>/gi, '\n\n')
     .replace(/<\/div>/gi, '\n')
     .replace(/<[^>]+>/g, ' ');
-  text = decodeEntities(text);
+  text = decodeHtmlEntities(text);
   return text
     .split('\n')
     .map((line) => line.replace(/[ \t]+/g, ' ').trim())

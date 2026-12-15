@@ -1,5 +1,8 @@
 export type SideEffect = 'read' | 'write' | 'exec' | 'network';
 
+/** 访问权限模式：manual 手动审批 / auto AI 审核必要时询问 / full 完全访问免审批。 */
+export type AccessMode = 'manual' | 'auto' | 'full';
+
 export type SessionState =
   | 'idle'
   | 'thinking'

@@ -155,6 +155,13 @@ test('PatchEngine.createFile：新建、拒绝覆盖与语法失败、撤销删�
       () => engine.createFile('src/empty/', 'x'),
       /非法文件路径/,
     );
+    // writeFile 支持覆盖已有文件，并可撤销恢复原内容。
+    const rewritten = await engine.writeFile('src/new.ts', 'export const n = 2;\n', { toolCallId: 'w-over' });
+    assert.equal(rewritten.created, false);
+    assert.equal(await fs.readFile(path.join(root, 'src', 'new.ts'), 'utf8'), 'export const n = 2;\n');
+    const undoneOverwrite = engine.undoLast();
+    assert.deepEqual(undoneOverwrite.restored, ['src/new.ts']);
+    assert.equal(await fs.readFile(path.join(root, 'src', 'new.ts'), 'utf8'), 'export const n = 1;\n');
     const undone = engine.undoLast();
     assert.deepEqual(undone.restored, ['src/new.ts']);
     assert.equal(await fs.access(path.join(root, 'src', 'new.ts')).then(() => true).catch(() => false), false);

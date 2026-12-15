@@ -22,6 +22,15 @@ export type ApprovalDecision = boolean | ApprovalResult;
 
 export type ApprovalHandler = (req: ApprovalRequest) => Promise<ApprovalDecision>;
 
+export type ApprovalReviewDecision = 'approve' | 'ask' | 'deny';
+
+export interface ApprovalReviewRequest extends ApprovalRequest {
+  command: string;
+}
+
+/** 自动审批（由 AI 审核）回调：返回 approve/ask/deny；缺省或异常时回退询问用户。 */
+export type ApprovalReviewer = (req: ApprovalReviewRequest) => Promise<ApprovalReviewDecision>;
+
 export interface QuestionRequest {
   callId: string;
   question: string;

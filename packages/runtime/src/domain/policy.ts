@@ -113,7 +113,7 @@ function evaluateInner(
   }
   if (def.sideEffect === 'read') return { decision: 'allow', reason: '只读操作' };
   if (def.name === 'task_todo') return { decision: 'allow', reason: '会话内计划，无文件副作用' };
-  if (def.name === 'edit_file' || def.name === 'apply_patch' || def.name === 'write_file') {
+  if (def.name === 'edit_file' || def.name === 'apply_patch' || def.name === 'write_file' || def.name === 'delete_file') {
     if (touchesMemoryFile(input)) {
       return { decision: 'ask', reason: '修改项目记忆 .loom/memory.md 需要确认' };
     }

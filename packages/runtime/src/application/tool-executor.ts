@@ -1,4 +1,5 @@
 import type {
+  AccessMode,
   EventMap,
   EventType,
   ModelMessage,
@@ -15,7 +16,11 @@ import type { PendingToolCall } from '../domain/checkpoint.ts';
 import { approvalKey, describeCall } from '../domain/task-loop.ts';
 import { evaluateToolCall, type PolicyMode } from '../domain/policy.ts';
 import type { ArtifactRepository } from '../domain/ports.ts';
-import type { ProcessedToolResult } from './contracts.ts';
+import type {
+  ApprovalReviewDecision,
+  ApprovalReviewer,
+  ProcessedToolResult,
+} from './contracts.ts';
 
 export interface ToolExecutionHost {
   registry: ToolRegistry;
@@ -31,6 +36,8 @@ export interface ToolExecutionHost {
     reason: string;
   }) => Promise<boolean | { approved: boolean; remember?: boolean }>;
   approvalRemember: Map<string, boolean>;
+  getAccessMode?: () => AccessMode;
+  reviewApproval?: ApprovalReviewer;
   artifactThresholdBytes: number;
   emit: <T extends EventType>(type: T, data: EventMap[T]) => void;
   setState: (state: SessionState) => void;
@@ -73,7 +80,12 @@ export class ToolExecutionService {
         const result = await execCall(call);
         processed = this.processResult(call, result);
         this.emitToolResult(call, processed.result);
-      } else if (pending.tool === 'edit_file' || pending.tool === 'apply_patch' || pending.tool === 'write_file') {
+      } else if (
+        pending.tool === 'edit_file' ||
+        pending.tool === 'apply_patch' ||
+        pending.tool === 'write_file' ||
+        pending.tool === 'delete_file'
+      ) {
         const changed = await this.changedTargets(pending.beforeHashes);
         if (pending.beforeHashes && changed.length === 0) {
           const result = await execCall(call);
@@ -151,39 +163,64 @@ export class ToolExecutionService {
       }
 
       if (risk === 'ask') {
-        const key = approvalKey(call);
-        const remembered = host.approvalRemember.get(key);
-        if (remembered === undefined) {
-          host.setState('awaiting_approval');
-          host.emit('approval.request', {
-            callId: call.callId,
-            command: describeCall(call),
-            reason: policy.reason,
-          });
-          let approved = false;
+        const mode: AccessMode = host.getAccessMode?.() ?? 'manual';
+        const command = describeCall(call);
+        let reviewed: ApprovalReviewDecision | undefined;
+        if (mode === 'full') {
+          reviewed = 'approve';
+        } else if (mode === 'auto' && host.reviewApproval) {
           try {
-            const response = await host.approval({
+            reviewed = await host.reviewApproval({
               callId: call.callId,
               tool: call.tool,
               input: call.input,
               reason: policy.reason,
+              command,
             });
-            const decision = typeof response === 'boolean' ? { approved: response } : response;
-            approved = decision.approved;
-            if (decision.remember) host.approvalRemember.set(key, approved);
           } catch {
-            approved = false;
+            reviewed = 'ask';
           }
-          if (!approved) {
-            const result = this.errorResult(`审批被拒绝: ${policy.reason}`);
+        }
+        if (reviewed === 'deny') {
+          const result = this.errorResult(`自动审批拒绝: ${policy.reason}`);
+          this.recordToolResult(call, result, results);
+          continue;
+        }
+        if (reviewed !== 'approve') {
+          const key = approvalKey(call);
+          const remembered = host.approvalRemember.get(key);
+          if (remembered === undefined) {
+            host.setState('awaiting_approval');
+            host.emit('approval.request', {
+              callId: call.callId,
+              command,
+              reason: policy.reason,
+            });
+            let approved = false;
+            try {
+              const response = await host.approval({
+                callId: call.callId,
+                tool: call.tool,
+                input: call.input,
+                reason: policy.reason,
+              });
+              const decision = typeof response === 'boolean' ? { approved: response } : response;
+              approved = decision.approved;
+              if (decision.remember) host.approvalRemember.set(key, approved);
+            } catch {
+              approved = false;
+            }
+            if (!approved) {
+              const result = this.errorResult(`审批被拒绝: ${policy.reason}`);
+              this.recordToolResult(call, result, results);
+              continue;
+            }
+            host.setState('tool_running');
+          } else if (!remembered) {
+            const result = this.errorResult(`审批被拒绝（本会话已记住）: ${policy.reason}`);
             this.recordToolResult(call, result, results);
             continue;
           }
-          host.setState('tool_running');
-        } else if (!remembered) {
-          const result = this.errorResult(`审批被拒绝（本会话已记住）: ${policy.reason}`);
-          this.recordToolResult(call, result, results);
-          continue;
         }
       }
 
@@ -226,7 +263,10 @@ export class ToolExecutionService {
     call: ToolCall,
   ): Promise<Record<string, string | null> | undefined> {
     let paths: string[] = [];
-    if ((call.tool === 'edit_file' || call.tool === 'write_file') && typeof call.input.path === 'string') {
+    if (
+      (call.tool === 'edit_file' || call.tool === 'write_file' || call.tool === 'delete_file') &&
+      typeof call.input.path === 'string'
+    ) {
       paths = [call.input.path];
     }
     if (call.tool === 'apply_patch' && typeof call.input.patch === 'string') {

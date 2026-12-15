@@ -62,6 +62,54 @@ export class PatchEngineCore {
     this.denyPaths = deps.denyPaths;
   }
 
+  /** 写入文件：不存在则新建，已存在则整文件覆盖；写前语法校验，写后进入影子仓库可撤销。 */
+  async writeFile(
+    inputPath: string,
+    content: string,
+    meta: PatchMeta = {},
+  ): Promise<{ change: FileEditSummary; created: boolean }> {
+    if (typeof content !== 'string') throw new PatchError('文件内容必须是字符串');
+    if (content.includes('\0')) throw new PatchError('文件内容包含非法字符');
+    const rel = this.workspace.normalizeInput(inputPath);
+    if (rel.length === 0 || rel.endsWith('/')) throw new PatchError(`非法文件路径: ${inputPath}`);
+    if (this.denyPaths?.(rel)) throw new PatchError(`策略拒绝修改敏感文件: ${rel}`);
+    const normalized = content.replace(/\r\n/g, '\n');
+    if (Buffer.byteLength(normalized, 'utf8') > this.workspace.maxFileBytes) {
+      throw new PatchError(`文件过大: ${rel}（超过上限 ${this.workspace.maxFileBytes} bytes）`);
+    }
+    let existing: ReadTextResult | null = null;
+    try {
+      existing = await this.workspace.readText(rel);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    await this.assertSyntax(rel, normalized);
+    const before = existing?.text ?? '';
+    const beforeHash = this.hash(before);
+    const afterHash = this.hash(normalized);
+    const hunks = computeHunks(before, normalized);
+    if (existing && hunks.length === 0) {
+      return { change: { path: rel, beforeHash, afterHash, hunks }, created: false };
+    }
+    const outRaw = existing ? toOriginalEol(normalized, existing.originalEol) : normalized;
+    const checkpointId = this.shadow.record(meta.toolCallId ?? 'write_file', [
+      {
+        path: rel,
+        beforeRaw: existing ? existing.rawText : null,
+        afterRaw: outRaw,
+        beforeHash,
+        afterHash,
+      },
+    ]);
+    try {
+      this.writeAtomic(path.join(this.workspace.root, ...rel.split('/')), outRaw);
+    } catch (err) {
+      if (checkpointId) this.shadow.remove(checkpointId);
+      throw err;
+    }
+    return { change: { path: rel, beforeHash, afterHash, hunks }, created: existing === null };
+  }
+
   /** 新建文件：拒绝覆盖已存在文件；写前语法校验，写后进入影子仓库可整文件撤销。 */
   async createFile(inputPath: string, content: string, meta: PatchMeta = {}): Promise<FileEditSummary> {
     if (typeof content !== 'string') throw new PatchError('文件内容必须是字符串');
@@ -97,11 +145,52 @@ export class PatchEngineCore {
     return { path: rel, beforeHash, afterHash, hunks };
   }
 
+  /** 删除文件：写入影子仓库后可精确撤销恢复；拒绝敏感路径与目录。 */
+  async deleteFile(inputPath: string, meta: PatchMeta = {}): Promise<FileEditSummary> {
+    const rel = this.workspace.normalizeInput(inputPath);
+    if (rel.length === 0 || rel.endsWith('/')) throw new PatchError(`非法文件路径: ${inputPath}`);
+    if (this.denyPaths?.(rel)) throw new PatchError(`策略拒绝修改敏感文件: ${rel}`);
+    let file;
+    try {
+      file = await this.workspace.readText(rel);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EISDIR') {
+        throw new PatchError(`仅支持删除文件，不能删除目录: ${rel}`);
+      }
+      throw err;
+    }
+    const beforeHash = this.hash(file.text);
+    const afterHash = this.hash('');
+    const hunks = computeHunks(file.text, '');
+    const checkpointId = this.shadow.record(meta.toolCallId ?? 'delete_file', [
+      { path: file.relPath, beforeRaw: file.rawText, afterRaw: null, beforeHash, afterHash },
+    ]);
+    try {
+      await this.workspace.removeFile(file.relPath);
+    } catch (err) {
+      if (checkpointId) this.shadow.remove(checkpointId);
+      throw err;
+    }
+    return { path: file.relPath, beforeHash, afterHash, hunks };
+  }
+
   /** 拒绝单个 diff hunk：将其反向应用回当前文件；当前文件与 hunk 不匹配时拒绝并给出现状错误。 */
   async rejectHunk(inputPath: string, hunk: FileEditSummary['hunks'][number], meta: PatchMeta = {}): Promise<FileEditSummary> {
     const rel = this.workspace.normalizeInput(inputPath);
     if (this.denyPaths?.(rel)) throw new PatchError(`策略拒绝修改敏感文件: ${rel}`);
-    const file = await this.workspace.readText(rel);
+    let fileText = '';
+    let originalEol: '\n' | '\r\n' = '\n';
+    let rawText: string | null = null;
+    const relPath = rel;
+    try {
+      const file = await this.workspace.readText(rel);
+      fileText = file.text;
+      originalEol = file.originalEol;
+      rawText = file.rawText;
+    } catch (err) {
+      // 文件已被 delete_file 删除时，从删除 hunk 反向恢复；其他读取错误继续抛出。
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
     const reversed: FileEditSummary['hunks'][number] = {
       oldStart: hunk.newStart,
       oldLines: hunk.newLines,
@@ -114,25 +203,26 @@ export class PatchEngineCore {
     };
     let applied: ReturnType<typeof applyHunksToContent>;
     try {
-      applied = applyHunksToContent(file.text, [reversed]);
+      applied = applyHunksToContent(fileText, [reversed]);
     } catch (err) {
       throw new PatchError(`无法拒绝该 hunk：${err instanceof Error ? err.message : String(err)}`);
     }
-    await this.assertSyntax(file.relPath, applied.content);
-    const beforeHash = this.hash(file.text);
+    await this.assertSyntax(relPath, applied.content);
+    const beforeHash = this.hash(fileText);
     const afterHash = this.hash(applied.content);
-    const outRaw = toOriginalEol(applied.content, file.originalEol);
-    const hunks = computeHunks(file.text, applied.content);
+    const outRaw = toOriginalEol(applied.content, originalEol);
+    const hunks = computeHunks(fileText, applied.content);
     const checkpointId = this.shadow.record(meta.toolCallId ?? 'reject_hunk', [
-      { path: file.relPath, beforeRaw: file.rawText, afterRaw: outRaw, beforeHash, afterHash },
+      { path: relPath, beforeRaw: rawText, afterRaw: outRaw, beforeHash, afterHash },
     ]);
+    const absPath = path.join(this.workspace.root, ...relPath.split('/'));
     try {
-      this.writeAtomic(file.absPath, outRaw);
+      this.writeAtomic(absPath, outRaw);
     } catch (err) {
       if (checkpointId) this.shadow.remove(checkpointId);
       throw err;
     }
-    return { path: file.relPath, beforeHash, afterHash, hunks };
+    return { path: relPath, beforeHash, afterHash, hunks };
   }
 
   async editFile(inputPath: string, edits: TextEdit[], meta: PatchMeta = {}): Promise<FileEditSummary> {

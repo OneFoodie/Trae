@@ -32,6 +32,8 @@ export interface SpawnAgentInput {
   task: string;
   paths?: string[];
   maxSteps?: number;
+  /** readonly：只读 Explorer；general：通用任务代理（可读写/执行，遵守策略与审批）。默认 general。 */
+  mode?: 'readonly' | 'general';
 }
 
 export interface AskUserInput {
@@ -82,6 +84,8 @@ export interface SkillCatalogItem {
 export interface LoadedSkill extends SkillCatalogItem {
   content: string;
   references: string[];
+  /** 可选的参考文件正文（全局技能无法通过工作区文件工具访问，随技能加载器一并提供）。 */
+  referenceDocs?: Array<{ path: string; content: string }>;
   path?: string;
 }
 

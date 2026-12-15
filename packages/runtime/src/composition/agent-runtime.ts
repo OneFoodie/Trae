@@ -33,6 +33,7 @@ import { FileCheckpointStore } from '../infrastructure/checkpoint-store.ts';
 import { EventBus } from '../infrastructure/event-bus.ts';
 import { JsonlEventStore } from '../infrastructure/event-store.ts';
 import { createTraceRecorder } from '../infrastructure/trace.ts';
+import { loadGlobalSkillsFromRoots } from '../infrastructure/global-skills.ts';
 
 const DENY_APPROVAL: ApprovalHandler = async () => false;
 
@@ -88,6 +89,12 @@ export interface AgentRuntimeOptions {
   retrievalLimit?: number;
   /** 恢复历史会话时注入的既有对话上下文（不含系统提示词）。 */
   initialHistory?: readonly ModelMessage[];
+  /** 全局技能目录列表（如本地 Trae ~/.trae-cn/skills、builtin_skills、plugins）。 */
+  globalSkillRoots?: string[];
+  /** 访问权限模式读取回调；默认 manual（或环境变量 LOOM_ACCESS_MODE）。 */
+  getAccessMode?: () => import('@loom/protocol').AccessMode;
+  /** 自动审批（AI 审核）回调。 */
+  reviewApproval?: import('../application/contracts.ts').ApprovalReviewer;
 }
 
 /** 组合根：把应用层端口解析为默认基础设施适配器。 */
@@ -121,6 +128,10 @@ export function resolveRuntimeDeps(opts: AgentRuntimeOptions): AgentRuntimeDeps 
   const mcpConfigs = opts.mcpServers ?? loadMcpServersFromEnv();
   const checkpointStore =
     opts.checkpointStore ?? (opts.checkpointDir ? new FileCheckpointStore(opts.checkpointDir) : undefined);
+  const globalSkills =
+    opts.globalSkillRoots && opts.globalSkillRoots.length > 0
+      ? loadGlobalSkillsFromRoots(opts.globalSkillRoots)
+      : [];
   return {
     sessionId: opts.sessionId ?? 'session-local',
     provider: opts.provider,
@@ -151,6 +162,9 @@ export function resolveRuntimeDeps(opts: AgentRuntimeOptions): AgentRuntimeDeps 
     auditUser: opts.auditUser ?? process.env.USER ?? process.env.USERNAME ?? 'local',
     ...(opts.quota ? { quota: opts.quota } : {}),
     ...(opts.initialHistory ? { initialHistory: opts.initialHistory } : {}),
+    ...(globalSkills.length > 0 ? { globalSkills } : {}),
+    ...(opts.getAccessMode ? { getAccessMode: opts.getAccessMode } : {}),
+    ...(opts.reviewApproval ? { reviewApproval: opts.reviewApproval } : {}),
   };
 }
 

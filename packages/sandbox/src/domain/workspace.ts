@@ -14,6 +14,10 @@ export interface WriteTextResult {
   bytes: number;
 }
 
+export interface RemoveFileResult {
+  relPath: string;
+}
+
 export interface DirEntry {
   name: string;
   kind: 'file' | 'dir';
@@ -42,6 +46,8 @@ export interface Workspace {
   resolveExisting(input: string): Promise<string>;
   readText(input: string): Promise<ReadTextResult>;
   writeText(input: string, text: string): Promise<WriteTextResult>;
+  /** 删除工作区内的普通文件（拒绝目录与符号链接，路径越界报错）。 */
+  removeFile(input: string): Promise<RemoveFileResult>;
   listDir(input?: string): Promise<DirEntry[]>;
   walkFiles(input?: string): AsyncGenerator<string>;
 }

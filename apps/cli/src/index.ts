@@ -10,6 +10,7 @@ import {
   AgentRuntime,
   createSearchStack,
   createStructuredSummarizer,
+  defaultGlobalSkillRoots,
   type ApprovalHandler,
   type AskUserHandler,
 } from '@loom/runtime';
@@ -270,6 +271,7 @@ async function main(): Promise<void> {
       ...(searchStack.searchReranker ? { searchReranker: searchStack.searchReranker } : {}),
       embeddingProvider: searchStack.embeddingProvider,
       vectorStore: searchStack.vectorStore,
+      globalSkillRoots: defaultGlobalSkillRoots(),
     });
   } catch (err) {
     rl.close();

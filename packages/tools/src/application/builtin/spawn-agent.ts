@@ -3,16 +3,21 @@ import type { ToolDef } from '../../domain/tool.ts';
 
 export const spawnAgentTool: ToolDef = {
   name: 'spawn_agent',
-  title: '派生只读子代理',
+  title: '派生并行子代理',
   description:
-    '派生一个只读 Explorer 子代理，在独立上下文中并行探索（读文件/检索），只返回结构化结论，不修改文件。' +
-    '适合跨多模块定位与大范围重构前的扇出探索。',
+    '派生独立上下文的并行任务子代理并返回结构化结论。' +
+    '默认 mode=general 为通用任务代理，可读写文件并按策略/审批执行命令，适合并行拆分独立子任务；' +
+    'mode=readonly 为只读 Explorer，仅允许读文件/检索，适合大范围定位。同一步可同时派生多个子代理并行执行。',
   inputSchema: {
     type: 'object',
     properties: {
-      task: { type: 'string', description: '交给子代理的探索任务' },
+      task: { type: 'string', description: '交给子代理的任务' },
       paths: { type: 'array', description: '限定目录列表，如 ["src/api"]' },
-      max_steps: { type: 'integer', description: '子代理最大步数 1~8，默认 4' },
+      max_steps: { type: 'integer', description: '子代理最大步数 1~8，默认 general=6 / readonly=4' },
+      mode: {
+        type: 'string',
+        description: '子代理模式：general（默认，通用任务/可写）或 readonly（只读 Explore）',
+      },
     },
     required: ['task'],
   },
@@ -29,8 +34,10 @@ export const spawnAgentTool: ToolDef = {
       ? input.paths.filter((item): item is string => typeof item === 'string')
       : undefined;
     const maxSteps = input.max_steps === undefined ? undefined : Number(input.max_steps);
+    const mode = input.mode === 'readonly' ? 'readonly' : 'general';
     return ctx.spawnAgent({
       task,
+      mode,
       ...(paths && paths.length > 0 ? { paths } : {}),
       ...(maxSteps !== undefined ? { maxSteps } : {}),
     });

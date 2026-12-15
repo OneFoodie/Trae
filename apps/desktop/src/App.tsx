@@ -36,6 +36,13 @@ import { Icon, type IconName } from './icons';
 import { DEFAULT_AGENTS, DEFAULT_AGENT_ID, type AgentProfile } from '../shared/agent-profiles';
 import { MarkdownContent } from './MarkdownContent';
 import { SettingsPanel } from './SettingsPanel';
+import { highlightCodeLines, languageForPath } from './syntax';
+import {
+  buildDraftChangeRecords,
+  collectAgentChangeRecords,
+  hunkStateKey,
+  type FileChangeRecord,
+} from './change-records';
 import { loadUiPrefs, saveUiPrefs, type UiPrefs } from './ui-prefs';
 import type {
   DiffHunk,
@@ -56,6 +63,22 @@ import type {
 const TerminalPanel = lazy(() =>
   import('./TerminalPanel').then((module) => ({ default: module.TerminalPanel })),
 );
+
+type AccessMode = 'manual' | 'auto' | 'full';
+
+const ACCESS_MODE_OPTIONS: Array<{ mode: AccessMode; label: string; description: string }> = [
+  { mode: 'manual', label: '手动审批', description: '重要操作由你确认' },
+  { mode: 'auto', label: '自动审批', description: '由 AI 审核，必要时再询问你' },
+  { mode: 'full', label: '完全访问', description: '不经审批，直接在本机运行' },
+];
+
+function accessModeLabel(mode: AccessMode): string {
+  return ACCESS_MODE_OPTIONS.find((item) => item.mode === mode)?.label ?? '手动审批';
+}
+
+function normalizeAccessMode(value: unknown): AccessMode {
+  return value === 'auto' || value === 'full' ? value : 'manual';
+}
 
 type CardKind =
   | 'user'
@@ -97,24 +120,22 @@ interface UiCard {
 type SidebarTab = 'explorer' | 'search' | 'git' | 'sessions';
 type BottomTab = 'terminal' | 'output' | 'problems';
 
-const KEYWORDS = new Set([
-  'export', 'import', 'from', 'function', 'return', 'if', 'else', 'const', 'let', 'var', 'class',
-  'interface', 'type', 'enum', 'extends', 'implements', 'async', 'await', 'new', 'throw', 'try',
-  'catch', 'finally', 'for', 'while', 'switch', 'case', 'break', 'continue', 'default', 'public',
-  'private', 'protected', 'static', 'readonly', 'abstract', 'true', 'false', 'null', 'undefined',
-  'this', 'super', 'in', 'of', 'as', 'def', 'lambda', 'pass', 'with', 'yield', 'raise', 'elif',
-  'func', 'package', 'struct', 'map', 'fn', 'pub', 'mut', 'use', 'match', 'impl', 'trait', 'mod',
-]);
-
-const TYPES = new Set([
-  'string', 'number', 'boolean', 'void', 'any', 'unknown', 'never', 'object', 'Promise', 'Array',
-  'Record', 'string', 'number', 'String', 'Number', 'Boolean', 'void', 'int', 'float', 'double',
-  'bool', 'char', 'byte', 'usize', 'i32', 'u32', 'Result', 'Option',
-]);
+interface ChangeFileRow {
+  file: string;
+  line: number;
+  added: number;
+  deleted: number;
+  hasDraft: boolean;
+}
 
 function baseName(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] ?? path;
+}
+
+function dirOf(path: string): string {
+  const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return index > 0 ? path.slice(0, index) : '';
 }
 
 function extOf(path: string): string {
@@ -286,6 +307,16 @@ function toolActivity(card: UiCard): { icon: IconName; label: string } {
         icon: 'reader',
         label: `${running ? '正在加载技能' : failed ? '技能加载失败' : '已加载技能'} ${typeof input.name === 'string' ? input.name : ''}`.trim(),
       };
+    case 'delete_file':
+      return {
+        icon: 'edit',
+        label: `${running ? '正在删除' : failed ? '删除失败' : '已删除'} ${path || card.title || ''}`.trim(),
+      };
+    case 'web_search':
+      return {
+        icon: 'search',
+        label: `${running ? '正在搜索' : failed ? '搜索失败' : '已搜索'} ${typeof input.query === 'string' ? input.query : ''}`.trim(),
+      };
     default:
       return {
         icon: 'file',
@@ -379,43 +410,6 @@ function parseDiffRows(diff: string): DiffRow[] {
     }
   }
   return rows;
-}
-
-function highlightLine(line: string, ext: string): ReactNode {
-  if (line.length === 0) return '\u00a0';
-  const hashComment = ['py', 'sh', 'ps1', 'rb', 'yml', 'yaml', 'toml'].includes(ext);
-  const commentAlt = hashComment ? '|#.*$' : '';
-  const re = new RegExp(
-    `(//.*$${commentAlt}|'[^']*'|"[^"]*"|\`[^\`]*\`|\\b\\d+(?:\\.\\d+)?\\b|\\b[A-Za-z_$][\\w$]*\\b)`,
-    'g',
-  );
-  const parts: ReactNode[] = [];
-  let last = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
-  while ((match = re.exec(line)) !== null) {
-    if (match.index > last) parts.push(line.slice(last, match.index));
-    const token = match[0];
-    const first = token[0];
-    let cls: string | undefined;
-    if (token.startsWith('//') || token.startsWith('#')) cls = 'tok-com';
-    else if (first === "'" || first === '"' || first === '`') cls = 'tok-str';
-    else if (/^\d/.test(token)) cls = 'tok-num';
-    else if (KEYWORDS.has(token)) cls = 'tok-key';
-    else if (TYPES.has(token)) cls = 'tok-type';
-    parts.push(
-      cls ? (
-        <span key={key++} className={cls}>
-          {token}
-        </span>
-      ) : (
-        token
-      ),
-    );
-    last = re.lastIndex;
-  }
-  if (last < line.length) parts.push(line.slice(last));
-  return parts;
 }
 
 function deriveCards(events: LoomEvent[]): UiCard[] {
@@ -741,10 +735,11 @@ function CodeViewer({
   text: string;
   activeLine: number | null;
 }) {
-  const ext = extOf(path);
-  const lines = useMemo(() => text.split('\n'), [text]);
+  const language = languageForPath(path);
+  const highlighted = useMemo(() => highlightCodeLines(text, language), [text, language]);
   const maxLines = 1500;
-  const visible = lines.slice(0, maxLines);
+  const totalLines = highlighted.length;
+  const visible = highlighted.slice(0, maxLines);
   useEffect(() => {
     if (activeLine === null) return;
     const el = document.querySelector('.code-line.active');
@@ -755,11 +750,14 @@ function CodeViewer({
       {visible.map((line, i) => (
         <div key={i} className={`code-line ${activeLine === i + 1 ? 'active' : ''}`}>
           <span className="line-no">{i + 1}</span>
-          <span className="line-text">{highlightLine(line, ext)}</span>
+          <span
+            className="line-text"
+            dangerouslySetInnerHTML={{ __html: line.length > 0 ? line : '\u00a0' }}
+          />
         </div>
       ))}
-      {lines.length > maxLines && (
-        <div className="code-truncated">文件较长，仅显示前 {maxLines} 行（共 {lines.length} 行）</div>
+      {totalLines > maxLines && (
+        <div className="code-truncated">文件较长，仅显示前 {maxLines} 行（共 {totalLines} 行）</div>
       )}
     </div>
   );
@@ -815,10 +813,6 @@ function budgetSectionLabel(key: string): string {
     tools: 'S5 工具观察',
   };
   return labels[key] ?? key;
-}
-
-function hunkStateKey(callId: string | undefined, file: string | undefined, index: number): string {
-  return `${callId || file || ''}:${index}`;
 }
 
 function InlineDiffView({
@@ -1084,9 +1078,12 @@ export default function App() {
   const [hunkStates, setHunkStates] = useState<Record<string, 'accepted' | 'rejected'>>({});
   const [pendingReviewFiles, setPendingReviewFiles] = useState<Record<string, boolean>>({});
   const [showInlineDiff, setShowInlineDiff] = useState(false);
+  const [changeMenuOpen, setChangeMenuOpen] = useState(true);
   const [showBudgetDetails, setShowBudgetDetails] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [accessMode, setAccessMode] = useState<AccessMode>('manual');
+  const [accessMenuOpen, setAccessMenuOpen] = useState(false);
   const [governanceOpen, setGovernanceOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuRequest | null>(null);
@@ -1115,7 +1112,6 @@ export default function App() {
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [files, setFiles] = useState<Record<string, string>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [editingFile, setEditingFile] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [activeLine, setActiveLine] = useState<number | null>(null);
 
@@ -1148,6 +1144,7 @@ export default function App() {
   const activeFileRef = useRef<string | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
+  const editHighlightRef = useRef<HTMLDivElement | null>(null);
   const gitStatusReqRef = useRef(0);
   const gitDiffReqRef = useRef(0);
   const sessionsReqRef = useRef(0);
@@ -1168,6 +1165,21 @@ export default function App() {
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
       return null;
+    }
+  }, []);
+
+  /** 外部（Agent 编辑 / 拒绝 / 撤销）改写磁盘后同步编辑器：无未保存手改时一并刷新草稿，避免显示旧内容或保存时回写覆盖。 */
+  const syncFileFromDisk = useCallback((file: string, text: string) => {
+    const previousSaved = filesRef.current[file];
+    filesRef.current = { ...filesRef.current, [file]: text };
+    setFiles((prev) => ({ ...prev, [file]: text }));
+    const currentDraft = draftsRef.current[file];
+    const clean = currentDraft === undefined || currentDraft === previousSaved;
+    if (clean) {
+      const nextDrafts = { ...draftsRef.current, [file]: text };
+      draftsRef.current = nextDrafts;
+      setDrafts(nextDrafts);
+      editHistoryRef.current[file] = { stack: [text], index: 0, lastPushAt: 0 };
     }
   }, []);
 
@@ -1328,7 +1340,12 @@ export default function App() {
     try {
       const res = await fetch(api('/api/settings'));
       if (!res.ok) return;
-      const data = (await res.json()) as { agents?: unknown; defaultAgent?: unknown };
+      const data = (await res.json()) as {
+        agents?: unknown;
+        defaultAgent?: unknown;
+        accessMode?: unknown;
+      };
+      setAccessMode(normalizeAccessMode(data.accessMode));
       const rawAgents = Array.isArray(data.agents) ? data.agents : [];
       const list: AgentProfile[] = [];
       for (const item of rawAgents) {
@@ -1362,6 +1379,36 @@ export default function App() {
     if (!ready || !info?.workspaceRoot) return;
     void loadAgentSettings();
   }, [ready, info?.workspaceRoot, loadAgentSettings]);
+
+  const changeAccessMode = useCallback(
+    async (mode: AccessMode) => {
+      setAccessMenuOpen(false);
+      const previous = accessMode;
+      setAccessMode(mode);
+      setNotice(null);
+      try {
+        const res = await fetch(api('/api/access-mode'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          accessMode?: unknown;
+          error?: string;
+        };
+        if (!res.ok) {
+          setAccessMode(previous);
+          setNotice(data.error ?? '保存访问权限失败');
+          return;
+        }
+        setAccessMode(normalizeAccessMode(data.accessMode ?? mode));
+      } catch (err) {
+        setAccessMode(previous);
+        setNotice(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [accessMode],
+  );
 
   // 工作区变化时刷新可插入的 Skill / MCP 块数据源。
   useEffect(() => {
@@ -1410,7 +1457,6 @@ export default function App() {
         setActiveFile(null);
         setFiles({});
         setDrafts({});
-        setEditingFile(null);
         setTree([]);
         setExpandedDirs({});
         setChangedFiles({});
@@ -1441,7 +1487,6 @@ export default function App() {
     setActiveFile(null);
     setFiles({});
     setDrafts({});
-    setEditingFile(null);
     setGitStatus(null);
     setGitDiff(null);
     setSearchQuery('');
@@ -1758,7 +1803,7 @@ export default function App() {
             void refreshGit();
             if (filesRef.current[file] !== undefined) {
               void fetchFileText(file).then((text) => {
-                if (text !== null) setFiles((prev) => ({ ...prev, [file]: text }));
+                if (text !== null) syncFileFromDisk(file, text);
               });
             }
           }
@@ -1784,7 +1829,7 @@ export default function App() {
           void refreshGit();
           if (file && filesRef.current[file] !== undefined) {
             void fetchFileText(file).then((text) => {
-              if (text !== null) setFiles((prev) => ({ ...prev, [file]: text }));
+              if (text !== null) syncFileFromDisk(file, text);
             });
           }
         }
@@ -1811,7 +1856,7 @@ export default function App() {
           for (const file of restored) {
             if (filesRef.current[file] !== undefined) {
               void fetchFileText(file).then((text) => {
-                if (text !== null) setFiles((prev) => ({ ...prev, [file]: text }));
+                if (text !== null) syncFileFromDisk(file, text);
               });
             }
           }
@@ -1821,7 +1866,7 @@ export default function App() {
       }
     };
     return () => source.close();
-  }, [ready, info?.workspaceRoot, info?.sessionId, refreshState, refreshTree, refreshGit, refreshSessions, fetchFileText]);
+  }, [ready, info?.workspaceRoot, info?.sessionId, refreshState, refreshTree, refreshGit, refreshSessions, fetchFileText, syncFileFromDisk]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -2109,14 +2154,8 @@ export default function App() {
       setGitDiff(null);
       setActiveFile(rel);
       setActiveLine(line ?? null);
-      if (review) {
-        // 从编辑卡片进入内联 diff 审阅时保留只读对比视图，可随时切回编辑。
-        setShowInlineDiff(true);
-        setEditingFile(null);
-        return;
-      }
-      // 编辑器默认进入可编辑状态：自动准备草稿与撤销历史。
-      setShowInlineDiff(false);
+      // 编辑器始终处于可编辑状态：打开文件即准备草稿与撤销历史。
+      setShowInlineDiff(review);
       if (draftsRef.current[rel] === undefined) {
         const nextDrafts = { ...draftsRef.current, [rel]: text };
         draftsRef.current = nextDrafts;
@@ -2129,7 +2168,6 @@ export default function App() {
           lastPushAt: 0,
         };
       }
-      setEditingFile(rel);
     },
     [fetchFileText],
   );
@@ -2158,7 +2196,6 @@ export default function App() {
       return;
     }
     clearDraft(rel);
-    setEditingFile((prev) => (prev === rel ? null : prev));
     setOpenTabs((prev) => {
       const idx = prev.indexOf(rel);
       const next = prev.filter((p) => p !== rel);
@@ -2170,26 +2207,6 @@ export default function App() {
       return next;
     });
   }, [clearDraft]);
-
-  const startEdit = useCallback((rel: string) => {
-    const current = filesRef.current[rel];
-    if (current === undefined) return;
-    if (draftsRef.current[rel] === undefined) {
-      const next = { ...draftsRef.current, [rel]: current };
-      draftsRef.current = next;
-      setDrafts(next);
-    }
-    if (!editHistoryRef.current[rel]) {
-      editHistoryRef.current[rel] = {
-        stack: [draftsRef.current[rel] ?? current],
-        index: 0,
-        lastPushAt: 0,
-      };
-    }
-    setShowInlineDiff(false);
-    setEditingFile(rel);
-    setActiveLine(null);
-  }, []);
 
   const cancelEdit = useCallback(async (rel: string) => {
     const draft = draftsRef.current[rel];
@@ -2206,7 +2223,10 @@ export default function App() {
       return;
     }
     clearDraft(rel);
-    setEditingFile((prev) => (prev === rel ? null : prev));
+    const original = filesRef.current[rel];
+    if (original !== undefined) {
+      editHistoryRef.current[rel] = { stack: [original], index: 0, lastPushAt: 0 };
+    }
   }, [clearDraft]);
 
   const updateDraft = useCallback((rel: string, value: string) => {
@@ -2243,12 +2263,12 @@ export default function App() {
   }, []);
 
   const undoDraft = useCallback(() => {
-    if (activeFile && editingFile === activeFile) applyDraftHistory(activeFile, -1);
-  }, [activeFile, editingFile, applyDraftHistory]);
+    if (activeFile) applyDraftHistory(activeFile, -1);
+  }, [activeFile, applyDraftHistory]);
 
   const redoDraft = useCallback(() => {
-    if (activeFile && editingFile === activeFile) applyDraftHistory(activeFile, 1);
-  }, [activeFile, editingFile, applyDraftHistory]);
+    if (activeFile) applyDraftHistory(activeFile, 1);
+  }, [activeFile, applyDraftHistory]);
 
   const saveFile = useCallback(async (rel: string) => {
     const text = draftsRef.current[rel];
@@ -2289,15 +2309,18 @@ export default function App() {
   }, [saving, refreshTree, refreshGit, clearDraft]);
 
   useEffect(() => {
-    if (!editingFile) return;
+    if (!activeFile) return;
     requestAnimationFrame(() => {
-      if (editorRef.current) {
-        editorRef.current.scrollTop = 0;
-        editorRef.current.focus();
+      const el = editorRef.current;
+      if (el) {
+        const targetTop = activeLine !== null ? Math.max(0, (activeLine - 1) * 21) : 0;
+        el.scrollTop = targetTop;
+        if (editHighlightRef.current) editHighlightRef.current.scrollTop = targetTop;
+        el.focus();
       }
-      if (gutterRef.current) gutterRef.current.scrollTop = 0;
+      if (gutterRef.current) gutterRef.current.scrollTop = editorRef.current?.scrollTop ?? 0;
     });
-  }, [editingFile]);
+  }, [activeFile, activeLine]);
 
   const onEditorKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -2372,15 +2395,200 @@ export default function App() {
   const workspaceName =
     info?.workspaceName ??
     (info?.workspaceRoot ? info.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() : 'loom');
-  const isEditing = activeFile !== null && editingFile === activeFile;
+  const isEditing = activeFile !== null;
   const draftValue = activeFile ? (drafts[activeFile] ?? files[activeFile] ?? '') : '';
   const activeDirty =
     activeFile !== null && drafts[activeFile] !== undefined && drafts[activeFile] !== files[activeFile];
   const draftLineCount = isEditing ? draftValue.split('\n').length : 0;
+  const draftLanguage = activeFile ? languageForPath(activeFile) : undefined;
+  const draftHighlighted = useMemo(
+    () => (isEditing ? highlightCodeLines(draftValue, draftLanguage) : []),
+    [isEditing, draftValue, draftLanguage],
+  );
   const activeHistory = activeFile ? editHistoryRef.current[activeFile] : undefined;
   const canUndoDraft = isEditing && (activeHistory?.index ?? 0) > 0;
   const canRedoDraft =
     isEditing && activeHistory !== undefined && activeHistory.index < activeHistory.stack.length - 1;
+  const changeRecords = useMemo<FileChangeRecord[]>(() => {
+    const agentRecords = collectAgentChangeRecords(events, hunkStates);
+    // 当前文件未保存草稿差异优先，并替换同文件的 Agent 记录避免重复。
+    if (activeFile) {
+      const saved = files[activeFile];
+      const draft = drafts[activeFile];
+      if (saved !== undefined && draft !== undefined && saved !== draft) {
+        const draftRecords = buildDraftChangeRecords(saved, draft).map<FileChangeRecord>((record) => ({
+          ...record,
+          id: `${activeFile}-${record.id}`,
+          file: activeFile,
+        }));
+        if (draftRecords.length > 0) {
+          return [...draftRecords, ...agentRecords.filter((record) => record.file !== activeFile)];
+        }
+      }
+    }
+    return agentRecords;
+  }, [events, hunkStates, activeFile, files, drafts]);
+
+  const agentHunksByFile = useMemo(() => {
+    const map = new Map<string, Array<{ callId: string; file: string; index: number; hunk: DiffHunk }>>();
+    for (const ev of events) {
+      if (ev.type !== 'edit.proposed') continue;
+      const data = ev.data ?? {};
+      const file = typeof data.file === 'string' ? data.file : '';
+      if (!file) continue;
+      const callId = String(data.callId ?? '');
+      const hunks = Array.isArray(data.hunks) ? (data.hunks as DiffHunk[]) : [];
+      hunks.forEach((hunk, index) => {
+        if (hunkStates[hunkStateKey(callId, file, index)] === 'rejected') return;
+        const list = map.get(file) ?? [];
+        list.push({ callId, file, index, hunk });
+        map.set(file, list);
+      });
+    }
+    return map;
+  }, [events, hunkStates]);
+
+  const jumpToEditorLine = useCallback(
+    (line: number, fileArg?: string) => {
+      const file = fileArg ?? activeFile;
+      if (!file) return;
+      setShowInlineDiff(false);
+      const run = (): void => {
+        const el = editorRef.current;
+        if (!el) return;
+        const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
+        const lines = value.split('\n');
+        const target = Math.max(1, Math.min(lines.length, line));
+        let offset = 0;
+        for (let i = 0; i < target - 1; i++) offset += (lines[i]?.length ?? 0) + 1;
+        const lineText = lines[target - 1] ?? '';
+        el.focus();
+        el.setSelectionRange(offset, offset + lineText.length);
+        const top = Math.max(0, (target - 1) * 21 - 63);
+        el.scrollTop = top;
+        if (editHighlightRef.current) editHighlightRef.current.scrollTop = top;
+        if (gutterRef.current) gutterRef.current.scrollTop = top;
+      };
+      requestAnimationFrame(() => requestAnimationFrame(run));
+    },
+    [activeFile],
+  );
+
+  const jumpToChangeRecord = useCallback(
+    (record: { file: string; line: number }) => {
+      if (record.file === activeFile) {
+        jumpToEditorLine(record.line, record.file);
+        return;
+      }
+      void openFile(record.file, record.line).then(() => {
+        jumpToEditorLine(record.line, record.file);
+      });
+    },
+    [activeFile, jumpToEditorLine, openFile],
+  );
+
+  const changeRows = useMemo<ChangeFileRow[]>(() => {
+    const rows = new Map<string, ChangeFileRow>();
+    for (const record of changeRecords) {
+      const existing = rows.get(record.file);
+      if (existing) {
+        existing.added += record.added;
+        existing.deleted += record.deleted;
+        if (record.source === 'draft') existing.hasDraft = true;
+      } else {
+        rows.set(record.file, {
+          file: record.file,
+          line: record.line,
+          added: record.added,
+          deleted: record.deleted,
+          hasDraft: record.source === 'draft',
+        });
+      }
+    }
+    return [...rows.values()];
+  }, [changeRecords]);
+
+  const acceptChangeRow = useCallback(
+    async (row: ChangeFileRow) => {
+      const file = row.file;
+      if (row.hasDraft && file === activeFile) {
+        await saveFile(file);
+      }
+      const hunks = agentHunksByFile.get(file) ?? [];
+      if (hunks.length === 0) return;
+      setHunkStates((prev) => {
+        const next = { ...prev };
+        for (const item of hunks) next[hunkStateKey(item.callId, file, item.index)] = 'accepted';
+        return next;
+      });
+      const editCards = cards.filter((card) => card.kind === 'edit' && card.file === file);
+      if (editCards.length > 0) {
+        setAcceptedEdits((prev) => {
+          const next = { ...prev };
+          for (const card of editCards) next[card.key] = true;
+          return next;
+        });
+      }
+      setPendingReviewFiles((prev) => {
+        if (!prev[file]) return prev;
+        const next = { ...prev };
+        delete next[file];
+        return next;
+      });
+    },
+    [activeFile, agentHunksByFile, cards, saveFile],
+  );
+
+  const rejectChangeRow = useCallback(
+    async (row: ChangeFileRow) => {
+      const file = row.file;
+      if (row.hasDraft && file === activeFile) {
+        clearDraft(file);
+        if ((agentHunksByFile.get(file) ?? []).length === 0) return;
+      }
+      const hunks = agentHunksByFile.get(file) ?? [];
+      if (hunks.length === 0) return;
+      let rejected = 0;
+      for (const item of [...hunks].reverse()) {
+        const result = await post('/api/edit/reject', { path: file, hunk: item.hunk });
+        if (result === null) break;
+        rejected++;
+        setHunkStates((prev) => ({
+          ...prev,
+          [hunkStateKey(item.callId, file, item.index)]: 'rejected',
+        }));
+      }
+      if (rejected === 0) return;
+      const text = await fetchFileText(file);
+      if (text !== null) syncFileFromDisk(file, text);
+      if (rejected === hunks.length) {
+        setChangedFiles((prev) => {
+          if (!prev[file]) return prev;
+          const next = { ...prev };
+          delete next[file];
+          return next;
+        });
+        setPendingReviewFiles((prev) => {
+          if (!prev[file]) return prev;
+          const next = { ...prev };
+          delete next[file];
+          return next;
+        });
+      }
+      void refreshTree();
+      void refreshGit();
+    },
+    [activeFile, agentHunksByFile, clearDraft, fetchFileText, post, refreshGit, refreshTree, syncFileFromDisk],
+  );
+
+  const changeTotals = useMemo(
+    () =>
+      changeRows.reduce(
+        (acc, row) => ({ added: acc.added + row.added, deleted: acc.deleted + row.deleted }),
+        { added: 0, deleted: 0 },
+      ),
+    [changeRows],
+  );
 
   const suggestions = useMemo(() => {
     const list: string[] = [];
@@ -2405,6 +2613,27 @@ export default function App() {
     setAppMenu(null);
     setCtxMenu({ x: event.clientX, y: event.clientY, items });
   }, []);
+
+  const openChangeRowMenu = useCallback(
+    (event: ReactMouseEvent, row: ChangeFileRow) => {
+      openContextMenu(event, [
+        {
+          id: 'accept-change',
+          label: '同意',
+          icon: 'check',
+          onSelect: () => void acceptChangeRow(row),
+        },
+        {
+          id: 'reject-change',
+          label: '拒绝',
+          icon: 'x',
+          danger: true,
+          onSelect: () => void rejectChangeRow(row),
+        },
+      ]);
+    },
+    [acceptChangeRow, openContextMenu, rejectChangeRow],
+  );
 
   const copyText = useCallback(async (text: string, label = '已复制') => {
     try {
@@ -2483,7 +2712,6 @@ export default function App() {
       const to = (result as { to?: string }).to ?? rel;
       setOpenTabs((prev) => prev.map((p) => (p === rel ? to : p.startsWith(`${rel}/`) ? `${to}${p.slice(rel.length)}` : p)));
       setActiveFile((prev) => (prev === rel ? to : prev));
-      setEditingFile((prev) => (prev === rel ? to : prev));
       setFiles((prev) => {
         if (prev[rel] === undefined) return prev;
         const nextFiles = { ...prev, [to]: prev[rel]! };
@@ -2518,7 +2746,6 @@ export default function App() {
       if (result === null) return;
       setOpenTabs((prev) => prev.filter((p) => p !== rel && !p.startsWith(`${rel}/`)));
       setActiveFile((prev) => (prev === rel || (prev !== null && prev.startsWith(`${rel}/`)) ? null : prev));
-      setEditingFile((prev) => (prev === rel || (prev !== null && prev.startsWith(`${rel}/`)) ? null : prev));
       setFiles((prev) => {
         const nextFiles = { ...prev };
         for (const key of Object.keys(nextFiles)) {
@@ -2627,105 +2854,87 @@ export default function App() {
     (event: ReactMouseEvent) => {
       const file = activeFile;
       if (!file) return;
-      const items: ContextMenuItem[] = [];
-      if (isEditing) {
-        items.push(
-          {
-            id: 'copy',
-            label: '复制',
-            icon: 'file',
-            shortcut: 'Ctrl+C',
-            onSelect: () => {
-              const el = editorRef.current;
-              const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
-              const selected = el ? value.slice(el.selectionStart, el.selectionEnd) : '';
-              void copyText(selected || value);
-            },
+      const items: ContextMenuItem[] = [
+        {
+          id: 'copy',
+          label: '复制',
+          icon: 'file',
+          shortcut: 'Ctrl+C',
+          onSelect: () => {
+            const el = editorRef.current;
+            const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
+            const selected = el ? value.slice(el.selectionStart, el.selectionEnd) : '';
+            void copyText(selected || value);
           },
-          {
-            id: 'cut',
-            label: '剪切',
-            icon: 'edit',
-            shortcut: 'Ctrl+X',
-            onSelect: () => {
-              const el = editorRef.current;
-              if (!el) return;
-              const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
-              const start = el.selectionStart;
-              const end = el.selectionEnd;
-              if (start === end) return;
-              void copyText(value.slice(start, end));
-              updateDraft(file, `${value.slice(0, start)}${value.slice(end)}`);
-            },
+        },
+        {
+          id: 'cut',
+          label: '剪切',
+          icon: 'edit',
+          shortcut: 'Ctrl+X',
+          onSelect: () => {
+            const el = editorRef.current;
+            if (!el) return;
+            const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
+            const start = el.selectionStart;
+            const end = el.selectionEnd;
+            if (start === end) return;
+            void copyText(value.slice(start, end));
+            updateDraft(file, `${value.slice(0, start)}${value.slice(end)}`);
           },
-          {
-            id: 'paste',
-            label: '粘贴',
-            icon: 'plus',
-            shortcut: 'Ctrl+V',
-            onSelect: () => {
-              void (async () => {
-                try {
-                  const text = await navigator.clipboard.readText();
-                  const el = editorRef.current;
-                  if (!el) return;
-                  const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
-                  const start = el.selectionStart;
-                  const end = el.selectionEnd;
-                  updateDraft(file, `${value.slice(0, start)}${text}${value.slice(end)}`);
-                } catch {
-                  setNotice('粘贴失败：无法读取剪贴板');
-                }
-              })();
-            },
+        },
+        {
+          id: 'paste',
+          label: '粘贴',
+          icon: 'plus',
+          shortcut: 'Ctrl+V',
+          onSelect: () => {
+            void (async () => {
+              try {
+                const text = await navigator.clipboard.readText();
+                const el = editorRef.current;
+                if (!el) return;
+                const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
+                const start = el.selectionStart;
+                const end = el.selectionEnd;
+                updateDraft(file, `${value.slice(0, start)}${text}${value.slice(end)}`);
+              } catch {
+                setNotice('粘贴失败：无法读取剪贴板');
+              }
+            })();
           },
-          { sep: true },
-          {
-            id: 'select-all',
-            label: '全选',
-            shortcut: 'Ctrl+A',
-            onSelect: () => {
-              editorRef.current?.focus();
-              editorRef.current?.select();
-            },
+        },
+        { sep: true },
+        {
+          id: 'select-all',
+          label: '全选',
+          shortcut: 'Ctrl+A',
+          onSelect: () => {
+            editorRef.current?.focus();
+            editorRef.current?.select();
           },
-          {
-            id: 'save',
-            label: '保存',
-            icon: 'check',
-            shortcut: 'Ctrl+S',
-            disabled: !activeDirty,
-            onSelect: () => void saveFile(file),
-          },
-          { sep: true },
-        );
-      } else {
-        items.push(
-          {
-            id: 'copy-content',
-            label: '复制文件内容',
-            icon: 'file',
-            onSelect: () => void copyText(filesRef.current[file] ?? ''),
-          },
-          { id: 'edit', label: '编辑文件', icon: 'edit', onSelect: () => startEdit(file) },
-          { sep: true },
-        );
-      }
-      items.push(
+        },
+        {
+          id: 'save',
+          label: '保存',
+          icon: 'check',
+          shortcut: 'Ctrl+S',
+          disabled: !activeDirty,
+          onSelect: () => void saveFile(file),
+        },
+        { sep: true },
         { id: 'copy-rel', label: '复制相对路径', icon: 'file', onSelect: () => void copyText(file) },
         { id: 'copy-abs', label: '复制绝对路径', icon: 'file', onSelect: () => void copyText(absPathOf(file)) },
         { id: 'reveal', label: '在资源管理器中显示', icon: 'folderOpen', onSelect: () => void revealFsEntry(file) },
-      );
+      ];
       openContextMenu(event, items);
     },
     [
       activeFile,
-      isEditing,
       activeDirty,
       copyText,
       updateDraft,
       saveFile,
-      startEdit,
       absPathOf,
       revealFsEntry,
       openContextMenu,
@@ -4423,7 +4632,7 @@ export default function App() {
                       </span>
                     )}
                     {activeFile && <span className="lang-badge">{fileLanguage(activeFile)}</span>}
-                    {activeFile && isEditing && (
+                    {activeFile && (
                       <>
                         {activeDirty && <span className="unsaved-badge">未保存</span>}
                         <button
@@ -4438,8 +4647,8 @@ export default function App() {
                         <button
                           type="button"
                           className="ghost-sm"
-                          onClick={() => cancelEdit(activeFile)}
-                          disabled={saving}
+                          onClick={() => void cancelEdit(activeFile)}
+                          disabled={saving || !activeDirty}
                         >
                           取消
                         </button>
@@ -4456,13 +4665,7 @@ export default function App() {
                         内联 diff
                       </button>
                     )}
-                    {activeFile && !isEditing && (
-                      <button type="button" className="ghost-sm" onClick={() => startEdit(activeFile)}>
-                        <Icon name="code" size={11} />
-                        编辑
-                      </button>
-                    )}
-                    {activeFile && changedFiles[activeFile] && !isEditing && (
+                    {activeFile && changedFiles[activeFile] && !activeDirty && (
                       <button type="button" className="ghost-sm" onClick={() => void undo(false)}>
                         <Icon name="undo" size={11} />
                         撤销
@@ -4471,7 +4674,7 @@ export default function App() {
                   </div>
                 </div>
                 <div
-                  className={`editor-body ${isEditing ? 'editing' : ''}`}
+                  className={`editor-body ${activeFile ? 'editing' : ''}`}
                   onContextMenu={(event) => openEditorContextMenu(event)}
                 >
                   {activeFile && files[activeFile] !== undefined ? (
@@ -4484,7 +4687,7 @@ export default function App() {
                         onKeep={keepHunk}
                         onReject={(callId, file, index, hunk) => void rejectHunk(callId, file, index, hunk)}
                       />
-                    ) : isEditing ? (
+                    ) : (
                       <div className="editor-edit">
                         <div className="edit-gutter" ref={gutterRef} aria-hidden="true">
                           {Array.from({ length: draftLineCount }, (_, index) => (
@@ -4493,24 +4696,37 @@ export default function App() {
                             </div>
                           ))}
                         </div>
-                        <textarea
-                          ref={editorRef}
-                          className="edit-textarea"
-                          value={draftValue}
-                          onChange={(event) => {
-                            if (activeFile) updateDraft(activeFile, event.target.value);
-                          }}
-                          onScroll={(event) => {
-                            if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
-                          }}
-                          onKeyDown={onEditorKeyDown}
-                          spellCheck={false}
-                          wrap="off"
-                          aria-label={`编辑 ${activeFile}`}
-                        />
+                        <div className="edit-area">
+                          <div className="edit-highlight" ref={editHighlightRef} aria-hidden="true">
+                            <pre
+                              className="edit-highlight-pre"
+                              dangerouslySetInnerHTML={{
+                                __html: draftHighlighted.length > 0 ? draftHighlighted.join('\n') : '\u00a0',
+                              }}
+                            />
+                          </div>
+                          <textarea
+                            ref={editorRef}
+                            className="edit-textarea"
+                            value={draftValue}
+                            onChange={(event) => {
+                              if (activeFile) updateDraft(activeFile, event.target.value);
+                            }}
+                            onScroll={(event) => {
+                              const target = event.currentTarget;
+                              if (gutterRef.current) gutterRef.current.scrollTop = target.scrollTop;
+                              if (editHighlightRef.current) {
+                                editHighlightRef.current.scrollTop = target.scrollTop;
+                                editHighlightRef.current.scrollLeft = target.scrollLeft;
+                              }
+                            }}
+                            onKeyDown={onEditorKeyDown}
+                            spellCheck={false}
+                            wrap="off"
+                            aria-label={`编辑 ${activeFile}`}
+                          />
+                        </div>
                       </div>
-                    ) : (
-                      <CodeViewer path={activeFile} text={files[activeFile]!} activeLine={activeLine} />
                     )
                   ) : (
                     <div className="editor-loading">
@@ -4802,6 +5018,65 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {changeRows.length > 0 && (
+                <div className={`change-combo ${changeMenuOpen ? 'open' : ''}`}>
+                  <button
+                    type="button"
+                    className="change-combo-trigger"
+                    onClick={() => setChangeMenuOpen((prev) => !prev)}
+                    aria-haspopup="listbox"
+                    aria-expanded={changeMenuOpen}
+                    title="展开或收起修改记录，点击记录可跳转到右侧编辑器对应行"
+                  >
+                    <Icon name="diff" size={12} />
+                    <span className="change-combo-title">修改记录</span>
+                    <span className="change-combo-count">{changeRows.length}</span>
+                    <span className="change-combo-totals">
+                      {changeTotals.added > 0 && <span className="add">+{changeTotals.added}</span>}
+                      {changeTotals.deleted > 0 && <span className="del">-{changeTotals.deleted}</span>}
+                    </span>
+                    <Icon name="chevronDown" size={11} className="change-combo-chevron" />
+                  </button>
+                  {changeMenuOpen && (
+                    <div className="change-combo-panel" role="listbox" aria-label="修改记录">
+                      {changeRows.map((row) => (
+                        <div
+                          key={row.file}
+                          role="option"
+                          className="change-combo-row"
+                          onContextMenu={(event) => openChangeRowMenu(event, row)}
+                        >
+                          <button
+                            type="button"
+                            className="change-combo-row-main"
+                            onClick={() => jumpToChangeRecord(row)}
+                            title={`跳转到 ${row.file} 第 ${row.line} 行`}
+                          >
+                            <span className="change-combo-file">{baseName(row.file)}</span>
+                            <span className="change-combo-path">{dirOf(row.file)}</span>
+                            <span className="change-combo-stats">
+                              {row.added > 0 && <span className="add">+{row.added}</span>}
+                              {row.deleted > 0 && <span className="del">-{row.deleted}</span>}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="change-combo-more"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              openChangeRowMenu(event, row);
+                            }}
+                            title="同意 / 拒绝"
+                            aria-label={`${baseName(row.file)} 更多操作`}
+                          >
+                            <Icon name="more" size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="composer" onContextMenu={(event) => composerContextMenu(event)}>
                 <ComposerEditor
                   ref={composerRef}
@@ -4819,6 +5094,68 @@ export default function App() {
                       <span className="chip-dot accent" />
                       @workspace
                     </span>
+                    <div className="access-control">
+                      <button
+                        type="button"
+                        className={`access-chip access-${accessMode}`}
+                        onClick={() => setAccessMenuOpen((prev) => !prev)}
+                        title="访问权限设置"
+                        aria-haspopup="dialog"
+                        aria-expanded={accessMenuOpen}
+                        data-access-mode={accessMode}
+                      >
+                        <Icon name="shield" size={11} />
+                        {accessModeLabel(accessMode)}
+                        <Icon name="chevronDown" size={10} />
+                      </button>
+                      {accessMenuOpen && (
+                        <>
+                          <div
+                            className="access-popover-backdrop"
+                            onClick={() => setAccessMenuOpen(false)}
+                          />
+                          <div className="access-popover" role="dialog" aria-label="访问权限设置">
+                            <div className="access-popover-head">
+                              <span className="access-popover-title">如何批准 Agent 的操作？</span>
+                              <button
+                                type="button"
+                                className="access-learn"
+                                onClick={() => {
+                                  setAccessMenuOpen(false);
+                                  setSettingsOpen(true);
+                                }}
+                              >
+                                了解更多
+                              </button>
+                            </div>
+                            <div className="access-options">
+                              {ACCESS_MODE_OPTIONS.map((option) => {
+                                const selected = accessMode === option.mode;
+                                return (
+                                  <button
+                                    key={option.mode}
+                                    type="button"
+                                    className={`access-option access-option-${option.mode} ${selected ? 'selected' : ''}`}
+                                    onClick={() => void changeAccessMode(option.mode)}
+                                    aria-pressed={selected}
+                                  >
+                                    <span className="access-option-text">
+                                      <strong>{option.label}</strong>
+                                      <span>{option.description}</span>
+                                    </span>
+                                    {selected && (
+                                      <span className="access-option-check">
+                                        <Icon name="check" size={14} />
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </>
+                      )}
+                    </div>
                     <button
                       type="button"
                       className="mode-chip"

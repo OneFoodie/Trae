@@ -8,6 +8,7 @@ import {
   normalizeModelNameForVendor,
   type VendorId,
 } from '../../shared/model-vendors.ts';
+import type { AccessMode } from '@loom/protocol';
 import {
   AGENT_DESCRIPTION_MAX_LENGTH,
   AGENT_INSTRUCTION_MAX_LENGTH,
@@ -54,6 +55,7 @@ export interface PersistedSettings {
   mcpServers: McpServerEntry[];
   agents: AgentProfile[];
   defaultAgent: string;
+  accessMode?: AccessMode;
   modelBaseUrl: string;
   modelName: string;
   modelApiKey: string;
@@ -80,6 +82,7 @@ export interface EffectiveSettings {
   mcpServers: McpServerEntry[];
   agents: AgentProfile[];
   defaultAgent: string;
+  accessMode: AccessMode;
   modelBaseUrl: string;
   modelName: string;
   modelApiKey: string;
@@ -92,6 +95,12 @@ export interface EffectiveSettings {
   embeddingApiKey: string;
   terminalShell: string;
   keyStatuses: Record<KeyField, KeyStatus>;
+}
+
+export const ACCESS_MODES: readonly AccessMode[] = ['manual', 'auto', 'full'];
+
+export function isAccessMode(value: unknown): value is AccessMode {
+  return value === 'manual' || value === 'auto' || value === 'full';
 }
 
 export type PublicSettings = Omit<EffectiveSettings, KeyField>;
@@ -120,6 +129,7 @@ const DEFAULTS = {
   summaryModel: DEFAULT_SUMMARY_MODEL,
   embeddingModel: 'text-embedding-3-small',
   mcpServers: [] as McpServerEntry[],
+  accessMode: 'manual' as AccessMode,
 };
 
 function normalizeStringRecord(raw: unknown): Record<string, string> | undefined {
@@ -283,6 +293,7 @@ export function parsePersistedSettings(parsed: unknown): PartialSettings {
   if (typeof obj.defaultAgent === 'string' && AGENT_ID_PATTERN.test(obj.defaultAgent.trim())) {
     out.defaultAgent = obj.defaultAgent.trim();
   }
+  if (isAccessMode(obj.accessMode)) out.accessMode = obj.accessMode;
   for (const field of TEXT_FIELDS) {
     const value = obj[field];
     if (typeof value === 'string' && value.length <= maxLengthFor(field) && !hasControlChar(value)) {
@@ -391,6 +402,11 @@ export function resolveSettings(
     agents.some((agent) => agent.id === persisted.defaultAgent)
       ? persisted.defaultAgent
       : agents[0]!.id;
+  const accessMode: AccessMode = isAccessMode(persisted.accessMode)
+    ? persisted.accessMode
+    : isAccessMode(env.LOOM_ACCESS_MODE)
+      ? env.LOOM_ACCESS_MODE
+      : DEFAULTS.accessMode;
 
   return {
     provider,
@@ -398,6 +414,7 @@ export function resolveSettings(
     mcpServers,
     agents,
     defaultAgent,
+    accessMode,
     modelBaseUrl,
     modelName,
     modelApiKey,
@@ -435,7 +452,7 @@ function validateUrl(field: TextField, value: string): void {
   }
 }
 
-type SettingsTextValues = Omit<PersistedSettings, KeyField | 'mcpServers' | 'agents' | 'defaultAgent'>;
+type SettingsTextValues = Omit<PersistedSettings, KeyField | 'mcpServers' | 'agents' | 'defaultAgent' | 'accessMode'>;
 
 function validateTextInput(raw: Record<string, unknown>): SettingsTextValues {
   const provider = raw.provider;
@@ -486,6 +503,8 @@ export interface ValidatedSettingsUpdate {
   agents?: AgentProfile[];
   /** 未提供时保留既有默认智能体。 */
   defaultAgent?: string;
+  /** 未提供时保留既有访问权限模式。 */
+  accessMode?: AccessMode;
 }
 
 /** 纯函数：校验设置保存请求（文本字段、密钥、清除列表、MCP 配置）。 */
@@ -542,6 +561,14 @@ export function validateSettingsPayload(raw: unknown): ValidatedSettingsUpdate {
     defaultAgent = value;
   }
 
+  let accessMode: AccessMode | undefined;
+  if (body.accessMode !== undefined) {
+    if (!isAccessMode(body.accessMode)) {
+      throw new SettingsValidationError('accessMode 必须是 manual / auto / full');
+    }
+    accessMode = body.accessMode;
+  }
+
   return {
     textValues,
     clearKeys,
@@ -549,6 +576,7 @@ export function validateSettingsPayload(raw: unknown): ValidatedSettingsUpdate {
     ...(mcpServers !== undefined ? { mcpServers } : {}),
     ...(agents !== undefined ? { agents } : {}),
     ...(defaultAgent !== undefined ? { defaultAgent } : {}),
+    ...(accessMode !== undefined ? { accessMode } : {}),
   };
 }
 
@@ -574,6 +602,7 @@ export function mergeSettingsUpdate(
   } else if (update.defaultAgent !== undefined) {
     merged.defaultAgent = update.defaultAgent;
   }
+  if (update.accessMode !== undefined) merged.accessMode = update.accessMode;
   for (const key of update.clearKeys) delete merged[key];
   for (const key of KEY_FIELDS) {
     const value = update.newKeys[key];

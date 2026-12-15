@@ -1,6 +1,8 @@
 import {
+  isAccessMode,
   mergeSettingsUpdate,
   resolveSettings,
+  SettingsValidationError,
   toPublicSettings,
   validateSettingsPayload,
   type EffectiveSettings,
@@ -13,6 +15,7 @@ export class SettingsService {
   constructor(
     private readonly repository: SettingsRepository,
     private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly onChange?: (effective: EffectiveSettings) => void,
   ) {}
 
   async getPublicSettings(): Promise<PublicSettings> {
@@ -26,6 +29,20 @@ export class SettingsService {
     const merged = mergeSettingsUpdate(existing, update);
     await this.repository.write(merged);
     const effective = resolveSettings(merged, this.env);
+    this.onChange?.(effective);
+    return { effective, public: toPublicSettings(effective) };
+  }
+
+  /** 仅更新访问权限模式并持久化，供输入区快捷切换使用。 */
+  async setAccessMode(rawMode: unknown): Promise<{ effective: EffectiveSettings; public: PublicSettings }> {
+    if (!isAccessMode(rawMode)) {
+      throw new SettingsValidationError('accessMode 必须是 manual / auto / full');
+    }
+    const existing = await this.repository.load(() => undefined);
+    const merged = { ...existing, accessMode: rawMode };
+    await this.repository.write(merged);
+    const effective = resolveSettings(merged, this.env);
+    this.onChange?.(effective);
     return { effective, public: toPublicSettings(effective) };
   }
 }

@@ -16,6 +16,8 @@ import { fetchUrlTool } from './application/builtin/fetch-url.ts';
 import { toolSearchTool } from './application/builtin/tool-search.ts';
 import { mcpCallTool } from './application/builtin/mcp-call.ts';
 import { skillTool } from './application/builtin/skill.ts';
+import { deleteFileTool } from './application/builtin/delete-file.ts';
+import { webSearchTool } from './application/builtin/web-search.ts';
 
 export * from './domain/tool.ts';
 export * from './domain/registry.ts';
@@ -38,6 +40,8 @@ export {
   toolSearchTool,
   mcpCallTool,
   skillTool,
+  deleteFileTool,
+  webSearchTool,
 };
 
 /** 内置工具集：注册顺序固定，新增工具追加到末尾，保证 prompt 前缀稳定。 */
@@ -59,5 +63,7 @@ export function createBuiltinRegistry(): ToolRegistry {
     .registerDeferred(fetchUrlTool)
     .register(toolSearchTool)
     .registerDeferred(mcpCallTool)
-    .register(skillTool);
+    .register(skillTool)
+    .registerDeferred(deleteFileTool)
+    .registerDeferred(webSearchTool);
 }

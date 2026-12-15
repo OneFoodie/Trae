@@ -16,6 +16,7 @@ export * from './infrastructure/audit-log.ts';
 export * from './infrastructure/checkpoint-store.ts';
 export * from './infrastructure/event-bus.ts';
 export * from './infrastructure/event-store.ts';
+export * from './infrastructure/global-skills.ts';
 export * from './infrastructure/reranker.ts';
 export * from './infrastructure/search-setup.ts';
 export * from './infrastructure/summarizer.ts';

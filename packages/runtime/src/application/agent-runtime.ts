@@ -1,4 +1,5 @@
 import type {
+  AccessMode,
   AnyLoomEvent,
   BudgetSnapshot,
   EventMap,
@@ -43,9 +44,10 @@ import type {
 } from '../domain/ports.ts';
 import { quotaExceeded, type QuotaLimits } from '../domain/quota.ts';
 import { isSensitiveSkillName, parseSkillDocument } from '../domain/skill.ts';
-import { addUsage, stableStringify, TurnStallDetector } from '../domain/task-loop.ts';
+import { addUsage, approvalKey, describeCall, stableStringify, TurnStallDetector } from '../domain/task-loop.ts';
 import type {
   ApprovalHandler,
+  ApprovalReviewer,
   AskUserHandler,
   CriticInput,
   CriticResult,
@@ -88,6 +90,12 @@ export interface AgentRuntimeDeps {
   auditUser: string;
   quota?: QuotaLimits;
   initialHistory?: readonly ModelMessage[];
+  /** 组合根注入的全局技能（如本地 Trae 用户/内置/插件技能）。 */
+  globalSkills?: readonly LoadedSkill[];
+  /** 访问权限模式读取回调（支持设置热更新）；默认 manual。 */
+  getAccessMode?: () => AccessMode;
+  /** 自动审批（AI 审核）回调；仅在 accessMode=auto 且提供时调用。 */
+  reviewApproval?: ApprovalReviewer;
 }
 
 export class AgentRuntimeCore {
@@ -122,6 +130,9 @@ export class AgentRuntimeCore {
   private readonly traceRecorder: TraceRecorder | undefined;
   private readonly auditUser: string;
   private readonly quota: QuotaLimits | undefined;
+  private readonly globalSkills: readonly LoadedSkill[];
+  private readonly getAccessMode: () => AccessMode;
+  private readonly reviewApproval: ApprovalReviewer | undefined;
   private readonly toolExecutor: ToolExecutionService;
   private sessionToolCalls = 0;
   private sessionUsage: Usage = { inputTokens: 0, outputTokens: 0 };
@@ -162,6 +173,9 @@ export class AgentRuntimeCore {
     this.traceRecorder = deps.traceRecorder;
     this.auditUser = deps.auditUser;
     this.quota = deps.quota;
+    this.globalSkills = deps.globalSkills ?? [];
+    this.getAccessMode = deps.getAccessMode ?? (() => 'manual');
+    this.reviewApproval = deps.reviewApproval;
     this.lastBudget = { used: 0, limit: this.context.limitTokens, compacted: false };
     this.toolExecutor = new ToolExecutionService({
       registry: this.registry,
@@ -172,6 +186,8 @@ export class AgentRuntimeCore {
       platform: this.platform,
       approval: this.approval,
       approvalRemember: this.approvalRemember,
+      getAccessMode: () => this.getAccessMode(),
+      ...(this.reviewApproval ? { reviewApproval: this.reviewApproval } : {}),
       artifactThresholdBytes: this.artifactThresholdBytes,
       emit: (type, data) => this.emit(type, data),
       setState: (state) => this.setState(state),
@@ -346,6 +362,50 @@ export class AgentRuntimeCore {
             artifacts: this.artifacts,
             provider: this.provider,
             ...(this.subagentProvider ? { subagentProvider: this.subagentProvider } : {}),
+            patch: this.patch,
+            search: this.codeIndex,
+            policyMode: this.policyMode,
+            ...(this.platform ? { platform: this.platform } : {}),
+            skills,
+            approval: async (request) => {
+              const call: ToolCall = { callId: request.callId, tool: request.tool, input: request.input };
+              const accessMode = this.getAccessMode();
+              if (accessMode === 'full') return { approved: true };
+              if (accessMode === 'auto' && this.reviewApproval) {
+                try {
+                  const reviewed = await this.reviewApproval({
+                    callId: request.callId,
+                    tool: request.tool,
+                    input: request.input,
+                    reason: request.reason,
+                    command: describeCall(call),
+                  });
+                  if (reviewed === 'approve') return { approved: true };
+                  if (reviewed === 'deny') return { approved: false };
+                } catch {
+                  // AI 审核失败时回退人工审批。
+                }
+              }
+              const key = approvalKey(call);
+              const remembered = this.approvalRemember.get(key);
+              if (remembered !== undefined) return { approved: remembered };
+              this.setState('awaiting_approval');
+              this.emit('approval.request', {
+                callId: request.callId,
+                command: describeCall(call),
+                reason: request.reason,
+              });
+              let decision: { approved: boolean; remember?: boolean } = { approved: false };
+              try {
+                const response = await this.approval(request);
+                decision = typeof response === 'boolean' ? { approved: response } : response;
+              } catch {
+                decision = { approved: false };
+              }
+              if (decision.remember) this.approvalRemember.set(key, decision.approved);
+              if (decision.approved) this.setState('tool_running');
+              return decision;
+            },
           },
           input,
           controller.signal,
@@ -804,6 +864,10 @@ export class AgentRuntimeCore {
   /** 发现项目技能（.trae/skills 与 .loom/skills）：目录注入上下文，正文由 skill 工具按需加载。 */
   private async loadProjectSkills(): Promise<Map<string, LoadedSkill>> {
     const result = new Map<string, LoadedSkill>();
+    for (const skill of this.globalSkills) {
+      if (!skill.name || result.has(skill.name)) continue;
+      result.set(skill.name, skill);
+    }
     for (const rootDir of ['.trae/skills', '.loom/skills']) {
       const entries = await this.sandbox.workspace.listDir(rootDir).catch(() => null);
       if (!entries) continue;
@@ -815,11 +879,21 @@ export class AgentRuntimeCore {
           const parsed = parseSkillDocument(file.text, entry.name);
           if (isSensitiveSkillName(parsed.name) || result.has(parsed.name)) continue;
           const references: string[] = [];
+          const referenceDocs: Array<{ path: string; content: string }> = [];
           try {
             const refEntries = await this.sandbox.workspace.listDir(`${rootDir}/${entry.name}/references`);
             for (const ref of refEntries) {
               if (ref.kind === 'file' && /\.(md|txt)$/i.test(ref.name)) {
-                references.push(`${rootDir}/${entry.name}/references/${ref.name}`);
+                const refPath = `references/${ref.name}`;
+                references.push(refPath);
+                try {
+                  const refFile = await this.sandbox.workspace.readText(
+                    `${rootDir}/${entry.name}/references/${ref.name}`,
+                  );
+                  referenceDocs.push({ path: refPath, content: refFile.text.slice(0, 40_000) });
+                } catch {
+                  // 参考文件不可读时只保留文件名。
+                }
               }
             }
           } catch {
@@ -830,6 +904,7 @@ export class AgentRuntimeCore {
             description: parsed.description,
             content: file.text,
             references,
+            referenceDocs,
             path: skillFile,
           });
         } catch {

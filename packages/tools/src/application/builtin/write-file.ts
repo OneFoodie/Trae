@@ -6,10 +6,10 @@ const MAX_OUTPUT_BYTES = 64 * 1024;
 
 export const writeFileTool: ToolDef = {
   name: 'write_file',
-  title: '新建文件',
+  title: '写入文件',
   description:
-    '在工作区内新建文本文件并写入完整内容。仅用于创建尚不存在的文件；修改已有文件请使用 edit_file 或 apply_patch，' +
-    '不要用 write_file 整文件重写。写入前会做语法校验，失败则不落盘；创建的文件可通过撤销整文件删除。',
+    '在工作区内写入文本文件：文件不存在则新建，已存在则用完整内容覆盖写入。修改已有文件的局部内容优先使用 edit_file 或 apply_patch；' +
+    '需要整文件重写或用 write_file 覆盖已有文件时可直接调用。写入前会做语法校验，失败则不落盘；新建文件可撤销删除，覆盖文件可撤销恢复原内容。',
   inputSchema: {
     type: 'object',
     properties: {
@@ -26,7 +26,7 @@ export const writeFileTool: ToolDef = {
   async execute(input, ctx): Promise<ToolResult> {
     const startedAt = Date.now();
     if (!ctx.patch) throw new Error('当前会话未配置 Patch 引擎');
-    const change = await ctx.patch.createFile(
+    const { change, created } = await ctx.patch.writeFile(
       String(input.path ?? ''),
       String(input.content ?? ''),
       { toolCallId: ctx.toolCallId },
@@ -35,8 +35,16 @@ export const writeFileTool: ToolDef = {
       (sum, hunk) => sum + hunk.lines.filter((line) => line.kind === 'add').length,
       0,
     );
+    const removed = change.hunks.reduce(
+      (sum, hunk) => sum + hunk.lines.filter((line) => line.kind === 'del').length,
+      0,
+    );
     const diffText = formatHunks(change.hunks);
-    const summary = `新建 ${change.path}（${added} 行）`;
+    const summary = created
+      ? `新建 ${change.path}（${added} 行）`
+      : change.hunks.length === 0
+        ? `写入 ${change.path}：内容未变化`
+        : `写入 ${change.path}（+${added} −${removed}）`;
     return {
       ok: true,
       summary,

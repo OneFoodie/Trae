@@ -13,6 +13,7 @@ export const skillTool: ToolDef = {
     type: 'object',
     properties: {
       name: { type: 'string', description: '技能名，如 code-review-standards / dev-standards' },
+      reference: { type: 'string', description: '可选：读取技能的指定参考文件，如 references/checklist.md' },
     },
     required: ['name'],
   },
@@ -29,6 +30,27 @@ export const skillTool: ToolDef = {
     if (!skill) {
       const available = (ctx.listSkills?.() ?? []).map((item) => item.name).join(', ');
       throw new Error(`未找到技能: ${name}${available ? `（可用技能: ${available}）` : ''}`);
+    }
+    const reference = typeof input.reference === 'string' ? input.reference.trim() : '';
+    if (reference.length > 0) {
+      const normalized = reference.replace(/\\/g, '/').replace(/^\.\//, '');
+      const candidates = [normalized, normalized.replace(/^references\//, '')];
+      const doc = (skill.referenceDocs ?? []).find((item) => {
+        const path = item.path.replace(/\\/g, '/').replace(/^references\//, '');
+        return candidates.some((candidate) => candidate === item.path || candidate === path);
+      });
+      if (!doc) {
+        throw new Error(
+          `技能 ${skill.name} 未找到参考文件: ${reference}${skill.references.length > 0 ? `（可用: ${skill.references.join(', ')}）` : ''}`,
+        );
+      }
+      const docText = truncateUtf8(doc.content, MAX_OUTPUT_BYTES);
+      return {
+        ok: true,
+        summary: `加载技能参考：${skill.name}/${doc.path}`,
+        content: [{ type: 'text', text: docText.text }],
+        metrics: resultMetric(startedAt, docText.text, docText.truncated),
+      };
     }
     const sections = [`# 技能：${skill.name}`];
     if (skill.description) sections.push(skill.description);

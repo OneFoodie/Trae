@@ -96,6 +96,160 @@ test('项目技能：.trae/skills 目录渐进注入，skill 工具按需加载 
   });
 });
 
+test('全局技能：globalSkillRoots 注入技能目录，skill 工具加载全局技能与参考文件', async () => {
+  await withRepo(async (root) => {
+    const globalRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'loom-global-skills-'));
+    try {
+      await fs.mkdir(path.join(globalRoot, 'dev-standards', 'references'), { recursive: true });
+      await fs.writeFile(
+        path.join(globalRoot, 'dev-standards', 'SKILL.md'),
+        ['---', 'name: dev-standards', 'description: 通用开发规范与证据链', '---', '', '# 开发规范', '', '先想再写，结论带证据。'].join('\n'),
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(globalRoot, 'dev-standards', 'references', 'checklist.md'),
+        '# 自查清单\n- 已运行测试\n',
+        'utf8',
+      );
+      const seen: ModelMessage[][] = [];
+      const provider: ModelProvider = {
+        name: 'capture',
+        async *infer(req) {
+          seen.push(req.messages.map((m) => ({ ...m })));
+          const toolCount = req.messages.filter((m) => m.role === 'tool').length;
+          if (toolCount === 0) {
+            yield { type: 'tool_use', call: { callId: 'g1', tool: 'skill', input: { name: 'dev-standards' } } };
+            yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1, outputTokens: 1 } };
+            return;
+          }
+          if (toolCount === 1) {
+            yield {
+              type: 'tool_use',
+              call: { callId: 'g2', tool: 'skill', input: { name: 'dev-standards', reference: 'references/checklist.md' } },
+            };
+            yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1, outputTokens: 1 } };
+            return;
+          }
+          yield { type: 'text', delta: '已加载全局技能与参考文件。' };
+          yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
+        },
+      };
+      const runtime = new AgentRuntime({
+        workspaceRoot: root,
+        provider,
+        maxSteps: 4,
+        globalSkillRoots: [globalRoot],
+      });
+      const result = await runtime.runTask('按开发规范实现功能');
+      assert.equal(result.outcome, 'completed');
+      const catalog = seen[0]!.find((m) => m.role === 'system' && m.content.startsWith('## 可用技能（Skills）'));
+      assert.ok(catalog, '上下文应注入全局技能目录');
+      assert.match(catalog!.content, /- dev-standards: 通用开发规范与证据链/);
+      const toolMsgs = seen[2]!.filter((m) => m.role === 'tool');
+      assert.equal(toolMsgs.length, 2);
+      assert.match(toolMsgs[0]!.content, /先想再写/);
+      assert.match(toolMsgs[1]!.content, /已运行测试/);
+    } finally {
+      await fs.rm(globalRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+test('delete_file：运行时删除文件发出编辑事件，undoLastEdit 可恢复', async () => {
+  await withRepo(async (root) => {
+    const demoFile = path.join(root, 'src', 'demo.ts');
+    const original = await fs.readFile(demoFile, 'utf8');
+    const provider = new MockModelProvider([
+      {
+        thinking: '删除废弃文件 src/demo.ts。',
+        toolCalls: [{ callId: 'del-1', tool: 'delete_file', input: { path: 'src/demo.ts' } }],
+      },
+      { text: '已删除 src/demo.ts。', stopReason: 'end_turn' },
+    ]);
+    const runtime = new AgentRuntime({ workspaceRoot: root, provider });
+    const result = await runtime.runTask('删除废弃文件');
+    assert.equal(result.outcome, 'completed');
+    assert.equal(await fs.readFile(demoFile, 'utf8').then(() => true).catch(() => false), false);
+    const proposed = runtime.events.find((e) => e.type === 'edit.proposed');
+    assert.ok(proposed, '删除应发出 edit.proposed 事件');
+    assert.equal(proposed!.type === 'edit.proposed' ? proposed!.data.file : '', 'src/demo.ts');
+    const undo = runtime.undoLastEdit();
+    assert.deepEqual(undo.restored, ['src/demo.ts']);
+    assert.equal(await fs.readFile(demoFile, 'utf8'), original);
+  });
+});
+
+test('访问权限模式：完全访问与自动审批通过时跳过人工审批，自动审批询问时回退审批', async () => {
+  await withRepo(async (root) => {
+    const makeProvider = () =>
+      new MockModelProvider([
+        {
+          thinking: '执行只读命令检查环境。',
+          toolCalls: [
+            { callId: 'cmd-1', tool: 'run_command', input: { command: 'node -e "console.log(1)"' } },
+          ],
+        },
+        { text: '命令已执行', stopReason: 'end_turn' },
+      ]);
+    // full：完全访问，不触发人工审批
+    let approvalCalls = 0;
+    const fullRuntime = new AgentRuntime({
+      workspaceRoot: root,
+      provider: makeProvider(),
+      getAccessMode: () => 'full',
+      approval: async () => {
+        approvalCalls++;
+        return { approved: false };
+      },
+    });
+    const fullResult = await fullRuntime.runTask('执行命令');
+    assert.equal(fullResult.outcome, 'completed');
+    assert.equal(approvalCalls, 0);
+    assert.equal(fullRuntime.events.some((e) => e.type === 'approval.request'), false);
+    const fullToolResult = fullRuntime.events.find((e) => e.type === 'tool.result');
+    assert.equal(fullToolResult?.type === 'tool.result' ? fullToolResult.data.ok : false, true);
+
+    // auto + AI 审核 approve：不触发人工审批
+    let autoApprovalCalls = 0;
+    const autoRuntime = new AgentRuntime({
+      workspaceRoot: root,
+      provider: makeProvider(),
+      getAccessMode: () => 'auto',
+      reviewApproval: async () => 'approve',
+      approval: async () => {
+        autoApprovalCalls++;
+        return { approved: false };
+      },
+    });
+    const autoResult = await autoRuntime.runTask('执行命令');
+    assert.equal(autoResult.outcome, 'completed');
+    assert.equal(autoApprovalCalls, 0);
+
+    // auto + AI 审核 ask：回退人工审批，被拒绝时工具不执行
+    let askApprovalCalls = 0;
+    const askRuntime = new AgentRuntime({
+      workspaceRoot: root,
+      provider: makeProvider(),
+      getAccessMode: () => 'auto',
+      reviewApproval: async () => 'ask',
+      approval: async () => {
+        askApprovalCalls++;
+        return { approved: false };
+      },
+    });
+    const askResult = await askRuntime.runTask('执行命令');
+    assert.equal(askResult.outcome, 'completed');
+    assert.equal(askApprovalCalls, 1);
+    const askToolResult = askRuntime.events.find((e) => e.type === 'tool.result');
+    assert.equal(askToolResult?.type === 'tool.result' ? askToolResult.data.ok : true, false);
+    assert.match(
+      askToolResult?.type === 'tool.result' ? askToolResult.data.summary : '',
+      /审批被拒绝/,
+    );
+    assert.equal(askRuntime.events.some((e) => e.type === 'approval.request'), true);
+  });
+});
+
 test('ask_user：触发提问事件并挂起等待回答后继续任务', async () => {
   await withRepo(async (root) => {
     const provider = new MockModelProvider([
