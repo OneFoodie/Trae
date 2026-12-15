@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::env;
 use std::ffi::OsString;
@@ -87,6 +87,17 @@ fn is_bridge_ready(port: u16) -> bool {
         Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"),
         _ => false,
     }
+}
+
+/// 去掉 Windows 扩展长度前缀（\\?\），避免 Node 解析入口路径时把盘符当作根而报 EISDIR。
+fn strip_verbatim_path(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str() {
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let trimmed = rest.strip_prefix("UNC\\").map(|unc| format!(r"\\{unc}"));
+            return PathBuf::from(trimmed.unwrap_or_else(|| rest.to_string()));
+        }
+    }
+    path
 }
 
 fn find_project_root(start: &Path) -> Option<PathBuf> {
@@ -529,7 +540,7 @@ fn main() {
             install_update
         ])
         .setup(|app| {
-            let resource_dir = app.path().resource_dir().ok();
+            let resource_dir = app.path().resource_dir().ok().map(strip_verbatim_path);
             app.manage(BridgeManager::start(resource_dir));
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

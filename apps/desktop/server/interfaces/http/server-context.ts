@@ -78,6 +78,11 @@ export interface UiHttpContext {
   listSkills(): Promise<SkillInfo[]>;
   readSkill(name: string): Promise<{ info: SkillInfo; content: string }>;
   listMcpServers(): McpServerInfo[];
+  /** 工作区文件操作（仅允许工作区内路径）。 */
+  createEntry(input: string, kind: 'file' | 'dir'): Promise<{ path: string; kind: 'file' | 'dir' }>;
+  renameEntry(input: string, newName: string): Promise<{ from: string; to: string }>;
+  deleteEntry(input: string): Promise<{ path: string }>;
+  revealEntry(input: string): Promise<{ path: string }>;
   isBusy(): boolean;
   isSwitchingSession(): boolean;
   setSwitchingSession(value: boolean): void;

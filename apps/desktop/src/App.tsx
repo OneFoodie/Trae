@@ -8,6 +8,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
 import { api, isTauri } from './api';
@@ -17,6 +18,13 @@ import {
   type McpOption,
   type SkillOption,
 } from './ComposerEditor';
+import { ContextMenu, type ContextMenuItem, type ContextMenuRequest } from './ContextMenu';
+import {
+  closeAppWindow,
+  isAppWindowMaximized,
+  minimizeAppWindow,
+  toggleMaximizeAppWindow,
+} from './window-controls';
 import { createTranslator } from './i18n.ts';
 import { DirectoryPicker } from './DirectoryPicker';
 import { GovernancePanel } from './GovernancePanel';
@@ -657,6 +665,9 @@ function FileTreeView({
   onOpen,
   activeFile,
   changedFiles,
+  selectedPath,
+  onSelect,
+  onNodeContextMenu,
 }: {
   nodes: TreeNode[];
   expanded: Record<string, boolean>;
@@ -664,6 +675,9 @@ function FileTreeView({
   onOpen: (path: string) => void;
   activeFile: string | null;
   changedFiles: Record<string, boolean>;
+  selectedPath?: string | null;
+  onSelect?: (path: string) => void;
+  onNodeContextMenu?: (event: ReactMouseEvent, node: TreeNode) => void;
 }) {
   const renderNodes = (list: TreeNode[], depth: number): ReactNode =>
     list.map((node) => {
@@ -674,9 +688,20 @@ function FileTreeView({
         <div key={node.path}>
           <button
             type="button"
-            className={`tree-row ${activeFile === node.path ? 'active' : ''}`}
+            className={`tree-row ${activeFile === node.path ? 'active' : ''} ${
+              selectedPath === node.path ? 'selected' : ''
+            }`}
             style={pad}
-            onClick={() => (isDir ? onToggle(node.path) : onOpen(node.path))}
+            onClick={() => {
+              onSelect?.(node.path);
+              if (isDir) onToggle(node.path);
+              else onOpen(node.path);
+            }}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onNodeContextMenu?.(event, node);
+            }}
             title={node.path}
           >
             {isDir ? (
@@ -1055,6 +1080,11 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [governanceOpen, setGovernanceOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuRequest | null>(null);
+  const [selectedTreePath, setSelectedTreePath] = useState<string | null>(null);
+  const [helpDialog, setHelpDialog] = useState<'shortcuts' | 'about' | null>(null);
+  const [windowMaximized, setWindowMaximized] = useState(false);
+  const [appMenu, setAppMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [skills, setSkills] = useState<SkillOption[]>([]);
   const [mcpServers, setMcpServers] = useState<McpOption[]>([]);
   const [uiPrefs, setUiPrefs] = useState<UiPrefs>(() => loadUiPrefs());
@@ -1616,28 +1646,6 @@ export default function App() {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [events.length]);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      const mod = event.ctrlKey || event.metaKey;
-      if (!mod) return;
-      const key = event.key.toLowerCase();
-      if (key === 'k') {
-        event.preventDefault();
-        setSidebarOpen(true);
-        setSidebarTab('search');
-        requestAnimationFrame(() => searchInputRef.current?.focus());
-      } else if (key === 'b') {
-        event.preventDefault();
-        setSidebarOpen((prev) => !prev);
-      } else if (key === 'j') {
-        event.preventDefault();
-        setBottomOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
   const cards = useMemo(() => deriveCards(events), [events]);
   const filePaths = useMemo(() => {
     const out: string[] = [];
@@ -1852,35 +1860,6 @@ export default function App() {
     await post('/api/stop');
   }, [post]);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      const mod = event.ctrlKey || event.metaKey;
-      const key = event.key.toLowerCase();
-      if (mod && event.shiftKey && key === 'n') {
-        event.preventDefault();
-        if (!busy && !switchingSession) void createSession();
-        return;
-      }
-      if (mod && event.shiftKey && event.key === 'Enter') {
-        event.preventDefault();
-        acceptAllChanges();
-        return;
-      }
-      if (mod && key === 'l') {
-        event.preventDefault();
-        if (!agentOpen) setAgentOpen(true);
-        requestAnimationFrame(() => composerRef.current?.focus());
-        return;
-      }
-      if (event.key === 'Escape' && busy) {
-        event.preventDefault();
-        void stop();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [busy, switchingSession, createSession, acceptAllChanges, agentOpen, stop]);
-
   const runSearch = useCallback(async (override?: string) => {
     const q = (override ?? searchQuery).trim();
     if (q.length === 0) return;
@@ -2094,6 +2073,826 @@ export default function App() {
     activeFile !== null && drafts[activeFile] !== undefined && drafts[activeFile] !== files[activeFile];
   const draftLineCount = isEditing ? draftValue.split('\n').length : 0;
 
+  const openContextMenu = useCallback((event: ReactMouseEvent, items: ContextMenuItem[]) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (items.length === 0) return;
+    setAppMenu(null);
+    setCtxMenu({ x: event.clientX, y: event.clientY, items });
+  }, []);
+
+  const copyText = useCallback(async (text: string, label = '已复制') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(label);
+    } catch {
+      setNotice('复制失败：剪贴板不可用');
+    }
+  }, []);
+
+  const absPathOf = useCallback(
+    (rel: string): string => {
+      const root = info?.workspaceRoot ?? '';
+      if (!root) return rel;
+      const sep = root.includes('\\') ? '\\' : '/';
+      return `${root.replace(/[\\/]+$/, '')}${sep}${rel.replace(/[\\/]+/g, sep)}`;
+    },
+    [info?.workspaceRoot],
+  );
+
+  const createFsEntry = useCallback(
+    async (parentRel: string, kind: 'file' | 'dir') => {
+      const name = window.prompt(
+        kind === 'dir' ? '新建文件夹名称' : '新建文件名称（可包含相对路径）',
+        kind === 'dir' ? 'new-folder' : 'untitled.md',
+      );
+      const trimmed = name?.trim();
+      if (!trimmed) return;
+      const rel = parentRel ? `${parentRel.replace(/\/+$/, '')}/${trimmed}` : trimmed;
+      const result = await post('/api/fs/create', { path: rel, kind });
+      if (result === null) return;
+      const created = (result as { path?: string }).path ?? rel;
+      await refreshTree();
+      if (kind === 'file') void openFile(created);
+      setNotice(`已创建 ${created}`);
+    },
+    [post, refreshTree, openFile],
+  );
+
+  const renameFsEntry = useCallback(
+    async (rel: string) => {
+      const base = rel.split('/').pop() ?? rel;
+      const next = window.prompt('重命名', base);
+      const newName = next?.trim();
+      if (!newName || newName === base) return;
+      const result = await post('/api/fs/rename', { path: rel, newName });
+      if (result === null) return;
+      const to = (result as { to?: string }).to ?? rel;
+      setOpenTabs((prev) => prev.map((p) => (p === rel ? to : p.startsWith(`${rel}/`) ? `${to}${p.slice(rel.length)}` : p)));
+      setActiveFile((prev) => (prev === rel ? to : prev));
+      setEditingFile((prev) => (prev === rel ? to : prev));
+      setFiles((prev) => {
+        if (prev[rel] === undefined) return prev;
+        const nextFiles = { ...prev, [to]: prev[rel]! };
+        delete nextFiles[rel];
+        return nextFiles;
+      });
+      setDrafts((prev) => {
+        if (prev[rel] === undefined) return prev;
+        const nextDrafts = { ...prev, [to]: prev[rel]! };
+        delete nextDrafts[rel];
+        return nextDrafts;
+      });
+      await refreshTree();
+      setNotice(`已重命名为 ${to}`);
+    },
+    [post, refreshTree],
+  );
+
+  const deleteFsEntry = useCallback(
+    async (rel: string) => {
+      if (!window.confirm(`确定删除 ${rel} 吗？此操作不可恢复。`)) return;
+      const result = await post('/api/fs/delete', { path: rel });
+      if (result === null) return;
+      setOpenTabs((prev) => prev.filter((p) => p !== rel && !p.startsWith(`${rel}/`)));
+      setActiveFile((prev) => (prev === rel || (prev !== null && prev.startsWith(`${rel}/`)) ? null : prev));
+      setEditingFile((prev) => (prev === rel || (prev !== null && prev.startsWith(`${rel}/`)) ? null : prev));
+      setFiles((prev) => {
+        const nextFiles = { ...prev };
+        for (const key of Object.keys(nextFiles)) {
+          if (key === rel || key.startsWith(`${rel}/`)) delete nextFiles[key];
+        }
+        return nextFiles;
+      });
+      setDrafts((prev) => {
+        const nextDrafts = { ...prev };
+        for (const key of Object.keys(nextDrafts)) {
+          if (key === rel || key.startsWith(`${rel}/`)) delete nextDrafts[key];
+        }
+        return nextDrafts;
+      });
+      await refreshTree();
+      setNotice(`已删除 ${rel}`);
+    },
+    [post, refreshTree],
+  );
+
+  const revealFsEntry = useCallback(
+    async (rel: string) => {
+      await post('/api/fs/reveal', { path: rel });
+    },
+    [post],
+  );
+
+  const openTreeContextMenu = useCallback(
+    (event: ReactMouseEvent, node: TreeNode | null) => {
+      const baseDir = node === null ? '' : node.kind === 'dir' ? node.path : node.path.includes('/') ? node.path.slice(0, node.path.lastIndexOf('/')) : '';
+      const items: ContextMenuItem[] = [];
+      if (node) {
+        items.push(
+          node.kind === 'dir'
+            ? {
+                id: 'toggle',
+                label: expandedDirs[node.path] ? '折叠目录' : '展开目录',
+                icon: expandedDirs[node.path] ? 'chevronDown' : 'chevronRight',
+                onSelect: () => toggleDir(node.path),
+              }
+            : { id: 'open', label: '打开文件', icon: 'file', onSelect: () => void openFile(node.path) },
+          {
+            id: 'new-file',
+            label: '新建文件…',
+            icon: 'plus',
+            onSelect: () => void createFsEntry(baseDir, 'file'),
+          },
+          {
+            id: 'new-dir',
+            label: '新建文件夹…',
+            icon: 'folder',
+            onSelect: () => void createFsEntry(baseDir, 'dir'),
+          },
+          { sep: true },
+          { id: 'rename', label: '重命名…', icon: 'edit', shortcut: 'F2', onSelect: () => void renameFsEntry(node.path) },
+          { id: 'delete', label: '删除', icon: 'close', danger: true, shortcut: 'Del', onSelect: () => void deleteFsEntry(node.path) },
+          { sep: true },
+          {
+            id: 'copy-rel',
+            label: '复制相对路径',
+            icon: 'file',
+            onSelect: () => void copyText(node.path),
+          },
+          {
+            id: 'copy-abs',
+            label: '复制绝对路径',
+            icon: 'file',
+            onSelect: () => void copyText(absPathOf(node.path)),
+          },
+          {
+            id: 'reveal',
+            label: '在资源管理器中显示',
+            icon: 'folderOpen',
+            onSelect: () => void revealFsEntry(node.path),
+          },
+          { sep: true },
+          { id: 'refresh', label: '刷新', icon: 'refresh', shortcut: 'F5', onSelect: () => void refreshTree() },
+        );
+      } else {
+        items.push(
+          { id: 'new-file', label: '新建文件…', icon: 'plus', onSelect: () => void createFsEntry('', 'file') },
+          { id: 'new-dir', label: '新建文件夹…', icon: 'folder', onSelect: () => void createFsEntry('', 'dir') },
+          { sep: true },
+          { id: 'refresh', label: '刷新', icon: 'refresh', shortcut: 'F5', onSelect: () => void refreshTree() },
+          { id: 'switch', label: '切换工作区目录…', icon: 'folderOpen', onSelect: () => setPickerOpen(true) },
+        );
+      }
+      openContextMenu(event, items);
+    },
+    [
+      expandedDirs,
+      toggleDir,
+      openFile,
+      createFsEntry,
+      renameFsEntry,
+      deleteFsEntry,
+      revealFsEntry,
+      copyText,
+      absPathOf,
+      refreshTree,
+      openContextMenu,
+    ],
+  );
+
+  const openEditorContextMenu = useCallback(
+    (event: ReactMouseEvent) => {
+      const file = activeFile;
+      if (!file) return;
+      const items: ContextMenuItem[] = [];
+      if (isEditing) {
+        items.push(
+          {
+            id: 'copy',
+            label: '复制',
+            icon: 'file',
+            shortcut: 'Ctrl+C',
+            onSelect: () => {
+              const el = editorRef.current;
+              const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
+              const selected = el ? value.slice(el.selectionStart, el.selectionEnd) : '';
+              void copyText(selected || value);
+            },
+          },
+          {
+            id: 'cut',
+            label: '剪切',
+            icon: 'edit',
+            shortcut: 'Ctrl+X',
+            onSelect: () => {
+              const el = editorRef.current;
+              if (!el) return;
+              const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
+              const start = el.selectionStart;
+              const end = el.selectionEnd;
+              if (start === end) return;
+              void copyText(value.slice(start, end));
+              updateDraft(file, `${value.slice(0, start)}${value.slice(end)}`);
+            },
+          },
+          {
+            id: 'paste',
+            label: '粘贴',
+            icon: 'plus',
+            shortcut: 'Ctrl+V',
+            onSelect: () => {
+              void (async () => {
+                try {
+                  const text = await navigator.clipboard.readText();
+                  const el = editorRef.current;
+                  if (!el) return;
+                  const value = draftsRef.current[file] ?? filesRef.current[file] ?? '';
+                  const start = el.selectionStart;
+                  const end = el.selectionEnd;
+                  updateDraft(file, `${value.slice(0, start)}${text}${value.slice(end)}`);
+                } catch {
+                  setNotice('粘贴失败：无法读取剪贴板');
+                }
+              })();
+            },
+          },
+          { sep: true },
+          {
+            id: 'select-all',
+            label: '全选',
+            shortcut: 'Ctrl+A',
+            onSelect: () => {
+              editorRef.current?.focus();
+              editorRef.current?.select();
+            },
+          },
+          {
+            id: 'save',
+            label: '保存',
+            icon: 'check',
+            shortcut: 'Ctrl+S',
+            disabled: !activeDirty,
+            onSelect: () => void saveFile(file),
+          },
+          { sep: true },
+        );
+      } else {
+        items.push(
+          {
+            id: 'copy-content',
+            label: '复制文件内容',
+            icon: 'file',
+            onSelect: () => void copyText(filesRef.current[file] ?? ''),
+          },
+          { id: 'edit', label: '编辑文件', icon: 'edit', onSelect: () => startEdit(file) },
+          { sep: true },
+        );
+      }
+      items.push(
+        { id: 'copy-rel', label: '复制相对路径', icon: 'file', onSelect: () => void copyText(file) },
+        { id: 'copy-abs', label: '复制绝对路径', icon: 'file', onSelect: () => void copyText(absPathOf(file)) },
+        { id: 'reveal', label: '在资源管理器中显示', icon: 'folderOpen', onSelect: () => void revealFsEntry(file) },
+      );
+      openContextMenu(event, items);
+    },
+    [
+      activeFile,
+      isEditing,
+      activeDirty,
+      copyText,
+      updateDraft,
+      saveFile,
+      startEdit,
+      absPathOf,
+      revealFsEntry,
+      openContextMenu,
+    ],
+  );
+
+  const messageContextMenu = useCallback(
+    (event: ReactMouseEvent, card: UiCard) => {
+      const text = card.text ?? '';
+      const items: ContextMenuItem[] = [
+        {
+          id: 'copy-msg',
+          label: '复制消息内容',
+          icon: 'file',
+          onSelect: () => void copyText(text),
+        },
+      ];
+      if (card.kind === 'user' || card.kind === 'assistant') {
+        items.push({
+          id: 'quote',
+          label: '引用到输入框',
+          icon: 'edit',
+          onSelect: () => {
+            const quoted = `${text}\n`;
+            composerRef.current?.setText(quoted);
+            requestAnimationFrame(() => composerRef.current?.focus());
+          },
+        });
+      }
+      if (card.kind === 'user') {
+        items.push({
+          id: 'resend',
+          label: '重新发送',
+          icon: 'send',
+          onSelect: () => {
+            composerRef.current?.setText(text);
+            requestAnimationFrame(() => composerRef.current?.focus());
+          },
+        });
+      }
+      openContextMenu(event, items);
+    },
+    [copyText, openContextMenu],
+  );
+
+  const sessionContextMenu = useCallback(
+    (event: ReactMouseEvent, session: SessionSummary, active: boolean) => {
+      const items: ContextMenuItem[] = [
+        { id: 'rename', label: '重命名会话…', icon: 'edit', onSelect: () => void renameSession(session) },
+        {
+          id: 'delete',
+          label: active ? '当前会话不可删除' : '删除会话',
+          icon: 'close',
+          danger: true,
+          disabled: active || busy || switchingSession,
+          onSelect: () => void deleteSession(session),
+        },
+        { sep: true },
+        { id: 'copy-id', label: '复制会话 ID', icon: 'file', onSelect: () => void copyText(session.id) },
+      ];
+      openContextMenu(event, items);
+    },
+    [renameSession, deleteSession, copyText, openContextMenu, busy, switchingSession],
+  );
+
+  const composerContextMenu = useCallback(
+    (event: ReactMouseEvent) => {
+      const items: ContextMenuItem[] = [
+        {
+          id: 'copy',
+          label: '复制',
+          shortcut: 'Ctrl+C',
+          onSelect: () => {
+            const selection = window.getSelection()?.toString() ?? '';
+            void copyText(selection || prompt);
+          },
+        },
+        {
+          id: 'paste',
+          label: '粘贴',
+          shortcut: 'Ctrl+V',
+          onSelect: () => {
+            void (async () => {
+              try {
+                const text = await navigator.clipboard.readText();
+                composerRef.current?.setText(`${prompt}${text}`);
+                requestAnimationFrame(() => composerRef.current?.focus());
+              } catch {
+                setNotice('粘贴失败：无法读取剪贴板');
+              }
+            })();
+          },
+        },
+        { sep: true },
+        {
+          id: 'select-all',
+          label: '全选',
+          shortcut: 'Ctrl+A',
+          onSelect: () => {
+            const el = document.querySelector<HTMLElement>('.composer-editor');
+            el?.focus();
+            const range = document.createRange();
+            if (el) {
+              range.selectNodeContents(el);
+              const sel = window.getSelection();
+              sel?.removeAllRanges();
+              sel?.addRange(range);
+            }
+          },
+        },
+        {
+          id: 'clear',
+          label: '清空输入',
+          icon: 'close',
+          disabled: prompt.length === 0,
+          onSelect: () => {
+            composerRef.current?.clear();
+            requestAnimationFrame(() => composerRef.current?.focus());
+          },
+        },
+      ];
+      openContextMenu(event, items);
+    },
+    [prompt, copyText, openContextMenu],
+  );
+
+  useEffect(() => {
+    void isAppWindowMaximized().then(setWindowMaximized);
+  }, []);
+
+  const handleToggleMaximizeWindow = useCallback(() => {
+    void toggleMaximizeAppWindow().then((state) => {
+      if (state !== null) setWindowMaximized(state);
+    });
+  }, []);
+
+  const selectComposerAll = useCallback(() => {
+    const el = document.querySelector<HTMLElement>('.composer-editor');
+    if (!el) return;
+    el.focus();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  }, []);
+
+  const openWorkspaceMenu = useCallback(
+    (event: ReactMouseEvent) => {
+      openContextMenu(event, [
+        {
+          id: 'open-explorer',
+          label: '打开资源管理器',
+          icon: 'explorer',
+          onSelect: () => {
+            setSidebarOpen(true);
+            setSidebarTab('explorer');
+          },
+        },
+        { id: 'switch', label: '切换工作区目录…', icon: 'folderOpen', onSelect: () => setPickerOpen(true) },
+        {
+          id: 'refresh',
+          label: '刷新',
+          icon: 'refresh',
+          shortcut: 'F5',
+          onSelect: () => {
+            void refreshTree();
+            void refreshGit();
+          },
+        },
+        { sep: true },
+        {
+          id: 'copy-root',
+          label: '复制工作区路径',
+          icon: 'file',
+          onSelect: () => void copyText(info?.workspaceRoot ?? ''),
+        },
+      ]);
+    },
+    [openContextMenu, refreshTree, refreshGit, copyText, info?.workspaceRoot],
+  );
+
+  const searchHitMenu = useCallback(
+    (event: ReactMouseEvent, hit: SearchResult) => {
+      openContextMenu(event, [
+        {
+          id: 'open',
+          label: `打开 ${hit.path}:${hit.startLine}`,
+          icon: 'file',
+          onSelect: () => void openFile(hit.path, hit.startLine),
+        },
+        { id: 'copy-path', label: '复制相对路径', icon: 'file', onSelect: () => void copyText(hit.path) },
+        { id: 'copy-abs', label: '复制绝对路径', icon: 'file', onSelect: () => void copyText(absPathOf(hit.path)) },
+        {
+          id: 'copy-snippet',
+          label: '复制代码片段',
+          icon: 'code',
+          onSelect: () => void copyText(hit.text),
+        },
+        {
+          id: 'quote-ref',
+          label: '引用到输入框',
+          icon: 'edit',
+          onSelect: () => {
+            composerRef.current?.setText(`${prompt}@${hit.path} `);
+            requestAnimationFrame(() => composerRef.current?.focus());
+          },
+        },
+        { sep: true },
+        {
+          id: 'reveal',
+          label: '在资源管理器中显示',
+          icon: 'folderOpen',
+          onSelect: () => void revealFsEntry(hit.path),
+        },
+      ]);
+    },
+    [openContextMenu, openFile, copyText, absPathOf, revealFsEntry, prompt],
+  );
+
+  const gitFileMenu = useCallback(
+    (event: ReactMouseEvent, file: GitFileChange, forceStaged?: boolean) => {
+      openContextMenu(event, [
+        {
+          id: 'diff',
+          label: '查看差异',
+          icon: 'diff',
+          onSelect: () => void openGitDiff(file, forceStaged),
+        },
+        { id: 'open', label: '打开文件', icon: 'file', onSelect: () => void openFile(file.path) },
+        { sep: true },
+        { id: 'copy-path', label: '复制相对路径', icon: 'file', onSelect: () => void copyText(file.path) },
+        { id: 'copy-abs', label: '复制绝对路径', icon: 'file', onSelect: () => void copyText(absPathOf(file.path)) },
+        {
+          id: 'reveal',
+          label: '在资源管理器中显示',
+          icon: 'folderOpen',
+          onSelect: () => void revealFsEntry(file.path),
+        },
+        { sep: true },
+        { id: 'refresh', label: '刷新 Git 状态', icon: 'refresh', onSelect: () => void refreshGit() },
+      ]);
+    },
+    [openContextMenu, openGitDiff, openFile, copyText, absPathOf, revealFsEntry, refreshGit],
+  );
+
+  const toolCardMenu = useCallback(
+    (event: ReactMouseEvent, card: UiCard) => {
+      const output = card.text ?? '';
+      const input = card.input !== undefined ? JSON.stringify(card.input, null, 2) : '';
+      openContextMenu(event, [
+        { id: 'copy-output', label: '复制工具结果', icon: 'file', disabled: output.length === 0, onSelect: () => void copyText(output) },
+        { id: 'copy-input', label: '复制工具参数', icon: 'code', disabled: input.length === 0, onSelect: () => void copyText(input) },
+        {
+          id: 'quote-output',
+          label: '引用结果到输入框',
+          icon: 'edit',
+          disabled: output.length === 0,
+          onSelect: () => {
+            composerRef.current?.setText(`${prompt}${output}\n`);
+            requestAnimationFrame(() => composerRef.current?.focus());
+          },
+        },
+        { sep: true },
+        { id: 'copy-tool', label: `复制工具名 ${card.tool ?? ''}`.trim(), icon: 'blocks', disabled: !card.tool, onSelect: () => void copyText(card.tool ?? '') },
+      ]);
+    },
+    [openContextMenu, copyText, prompt],
+  );
+
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable === true;
+    };
+    const onKey = (event: KeyboardEvent): void => {
+      const mod = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (event.key === 'Escape' && helpDialog) {
+        event.preventDefault();
+        setHelpDialog(null);
+        return;
+      }
+      if (mod && event.shiftKey && key === 'n') {
+        event.preventDefault();
+        if (!busy && !switchingSession) void createSession();
+        return;
+      }
+      if (mod && event.shiftKey && event.key === 'Enter') {
+        event.preventDefault();
+        acceptAllChanges();
+        return;
+      }
+      if (mod && key === 'l') {
+        event.preventDefault();
+        if (!agentOpen) setAgentOpen(true);
+        requestAnimationFrame(() => composerRef.current?.focus());
+        return;
+      }
+      if (mod && key === 'k') {
+        event.preventDefault();
+        focusSearch();
+        return;
+      }
+      if (mod && key === 'b') {
+        event.preventDefault();
+        setSidebarOpen((prev) => !prev);
+        return;
+      }
+      if (mod && key === 'j') {
+        event.preventDefault();
+        setBottomOpen((prev) => !prev);
+        return;
+      }
+      if (mod && key === 'w') {
+        event.preventDefault();
+        if (activeFile) closeTab(activeFile);
+        return;
+      }
+      if (mod && key === 's') {
+        if (activeFile && isEditing) {
+          event.preventDefault();
+          void saveFile(activeFile);
+        }
+        return;
+      }
+      if (event.key === 'F2') {
+        if (selectedTreePath && !isEditableTarget(event.target)) {
+          event.preventDefault();
+          void renameFsEntry(selectedTreePath);
+        }
+        return;
+      }
+      if (event.key === 'Delete') {
+        if (selectedTreePath && !isEditableTarget(event.target)) {
+          event.preventDefault();
+          void deleteFsEntry(selectedTreePath);
+        }
+        return;
+      }
+      if (event.key === 'F5') {
+        event.preventDefault();
+        void refreshTree();
+        void refreshGit();
+        return;
+      }
+      if (event.key === 'Escape' && busy) {
+        event.preventDefault();
+        void stop();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [
+    helpDialog,
+    busy,
+    switchingSession,
+    createSession,
+    acceptAllChanges,
+    agentOpen,
+    stop,
+    focusSearch,
+    activeFile,
+    closeTab,
+    isEditing,
+    saveFile,
+    selectedTreePath,
+    renameFsEntry,
+    deleteFsEntry,
+    refreshTree,
+    refreshGit,
+  ]);
+
+  const appMenus: Array<{ id: string; label: string; items: ContextMenuItem[] }> = [
+    {
+      id: 'file',
+      label: '文件',
+      items: [
+        {
+          id: 'new-session',
+          label: '新建会话',
+          icon: 'plus',
+          shortcut: 'Ctrl+Shift+N',
+          onSelect: () => {
+            if (!busy && !switchingSession) void createSession();
+          },
+        },
+        { id: 'open-folder', label: '打开工作区目录…', icon: 'folderOpen', onSelect: () => setPickerOpen(true) },
+        {
+          id: 'refresh',
+          label: '刷新',
+          icon: 'refresh',
+          shortcut: 'F5',
+          onSelect: () => {
+            void refreshTree();
+            void refreshGit();
+          },
+        },
+        {
+          id: 'save',
+          label: '保存',
+          icon: 'check',
+          shortcut: 'Ctrl+S',
+          disabled: !(activeFile && isEditing && activeDirty),
+          onSelect: () => {
+            if (activeFile) void saveFile(activeFile);
+          },
+        },
+        { sep: true },
+        { id: 'quit', label: '退出', icon: 'close', onSelect: () => void closeAppWindow() },
+      ],
+    },
+    {
+      id: 'edit',
+      label: '编辑',
+      items: [
+        {
+          id: 'undo',
+          label: '撤销',
+          icon: 'undo',
+          shortcut: 'Ctrl+Z',
+          disabled: !(activeFile && isEditing),
+          onSelect: () => {
+            editorRef.current?.focus();
+            document.execCommand('undo');
+          },
+        },
+        {
+          id: 'redo',
+          label: '重做',
+          icon: 'refresh',
+          shortcut: 'Ctrl+Y',
+          disabled: !(activeFile && isEditing),
+          onSelect: () => {
+            editorRef.current?.focus();
+            document.execCommand('redo');
+          },
+        },
+        { sep: true },
+        {
+          id: 'copy-file',
+          label: '复制文件内容',
+          icon: 'file',
+          disabled: !activeFile,
+          onSelect: () => void copyText(activeFile ? (filesRef.current[activeFile] ?? '') : ''),
+        },
+        {
+          id: 'copy-file-path',
+          label: '复制文件路径',
+          icon: 'file',
+          disabled: !activeFile,
+          onSelect: () => void copyText(activeFile ?? ''),
+        },
+        { sep: true },
+        { id: 'select-all-composer', label: '全选输入框', shortcut: 'Ctrl+A', onSelect: () => selectComposerAll() },
+        {
+          id: 'clear-composer',
+          label: '清空输入',
+          disabled: prompt.length === 0,
+          onSelect: () => {
+            composerRef.current?.clear();
+            requestAnimationFrame(() => composerRef.current?.focus());
+          },
+        },
+        { sep: true },
+        { id: 'stop-task', label: '停止任务', icon: 'stop', shortcut: 'Esc', disabled: !busy, onSelect: () => void stop() },
+      ],
+    },
+    {
+      id: 'view',
+      label: '视图',
+      items: [
+        {
+          id: 'toggle-sidebar',
+          label: '切换侧栏',
+          icon: 'sidebar',
+          shortcut: 'Ctrl+B',
+          onSelect: () => setSidebarOpen((prev) => !prev),
+        },
+        { id: 'focus-search', label: '检索代码', icon: 'search', shortcut: 'Ctrl+K', onSelect: () => focusSearch() },
+        {
+          id: 'toggle-bottom',
+          label: '切换底部面板',
+          icon: 'terminal',
+          shortcut: 'Ctrl+J',
+          onSelect: () => setBottomOpen((prev) => !prev),
+        },
+        {
+          id: 'toggle-agent',
+          label: '切换 Agent 面板',
+          icon: 'panel',
+          onSelect: () => setAgentOpen((prev) => !prev),
+        },
+        { sep: true },
+        { id: 'governance', label: '治理与审计', icon: 'shield', onSelect: () => setGovernanceOpen(true) },
+        { id: 'settings', label: '设置', icon: 'settings', onSelect: () => setSettingsOpen(true) },
+      ],
+    },
+    {
+      id: 'window',
+      label: '窗口',
+      items: [
+        {
+          id: 'minimize',
+          label: '最小化',
+          icon: 'sidebar',
+          onSelect: () => void minimizeAppWindow(),
+        },
+        {
+          id: 'maximize',
+          label: windowMaximized ? '还原窗口' : '最大化',
+          icon: 'panel',
+          onSelect: () => handleToggleMaximizeWindow(),
+        },
+        { sep: true },
+        { id: 'close', label: '关闭窗口', icon: 'close', shortcut: 'Alt+F4', onSelect: () => void closeAppWindow() },
+      ],
+    },
+    {
+      id: 'help',
+      label: '帮助',
+      items: [
+        { id: 'shortcuts', label: '快捷键说明', icon: 'command', onSelect: () => setHelpDialog('shortcuts') },
+        { id: 'about', label: '关于 Loom', icon: 'sparkle', onSelect: () => setHelpDialog('about') },
+      ],
+    },
+  ];
+
   const renderCard = (card: UiCard, cardIndex: number) => {
     if (card.kind === 'plan') {
       return <PlanCardView key={card.key} items={card.todo ?? []} />;
@@ -2290,6 +3089,7 @@ export default function App() {
           className={`tool-card ${activityClass}`}
           open={card.ok === false}
           title={card.tool ?? 'tool'}
+          onContextMenu={(event) => toolCardMenu(event, card)}
         >
           <summary className="tool-head">
             <span className="tool-status">
@@ -2316,7 +3116,11 @@ export default function App() {
     }
     if (card.kind === 'user') {
       return (
-        <div key={card.key} className="msg user-msg">
+        <div
+          key={card.key}
+          className="msg user-msg"
+          onContextMenu={(event) => messageContextMenu(event, card)}
+        >
           <div className="user-bubble">
             {card.blocks && card.blocks.length > 0 && (
               <div className="user-blocks">
@@ -2335,7 +3139,11 @@ export default function App() {
     if (card.kind === 'skill' || card.kind === 'mcp') {
       const failed = card.ok === false;
       return (
-        <div key={card.key} className={`sys-card asset ${card.kind}-card ${failed ? 'error' : ''}`}>
+        <div
+          key={card.key}
+          className={`sys-card asset ${card.kind}-card ${failed ? 'error' : ''}`}
+          title={card.text}
+        >
           <Icon name={card.kind === 'skill' ? 'reader' : 'blocks'} size={13} />
           <div>
             <div className="sys-title">
@@ -2349,7 +3157,11 @@ export default function App() {
     }
     if (card.kind === 'assistant') {
       return (
-        <div key={card.key} className="msg assistant-msg">
+        <div
+          key={card.key}
+          className="msg assistant-msg"
+          onContextMenu={(event) => messageContextMenu(event, card)}
+        >
           <div className="assistant-avatar">
             <Icon name="sparkle" size={11} />
           </div>
@@ -2477,25 +3289,49 @@ export default function App() {
 
   return (
     <div className="app">
-      <header className="titlebar">
+      <header
+        className="titlebar"
+        data-tauri-drag-region
+        onDoubleClick={(event) => {
+          if ((event.target as HTMLElement).closest('button')) return;
+          handleToggleMaximizeWindow();
+        }}
+      >
         <div className="titlebar-left">
           <div className="traffic">
-            <span className="t-red" />
-            <span className="t-yellow" />
-            <span className="t-green" />
+            <button
+              type="button"
+              className="t-red"
+              title="关闭窗口"
+              aria-label="关闭窗口"
+              onClick={() => void closeAppWindow()}
+            />
+            <button
+              type="button"
+              className="t-yellow"
+              title="最小化"
+              aria-label="最小化"
+              onClick={() => void minimizeAppWindow()}
+            />
+            <button
+              type="button"
+              className="t-green"
+              title={windowMaximized ? '还原窗口' : '最大化'}
+              aria-label={windowMaximized ? '还原窗口' : '最大化'}
+              onClick={() => handleToggleMaximizeWindow()}
+            />
           </div>
-          <div className="brand-badge">
+          <div className="brand-badge" data-tauri-drag-region>
             <Icon name="sparkle" size={12} />
           </div>
-          <span className="brand-name">Loom</span>
+          <span className="brand-name" data-tauri-drag-region>
+            Loom
+          </span>
           <span className="titlebar-sep" />
           <button
             type="button"
             className="workspace-chip"
-            onClick={() => {
-              setSidebarOpen(true);
-              setSidebarTab('explorer');
-            }}
+            onClick={(event) => openWorkspaceMenu(event)}
             title={info?.workspaceRoot ?? ''}
           >
             <Icon name="folder" size={13} />
@@ -2539,6 +3375,35 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      <nav className="menubar" aria-label="应用菜单">
+        {appMenus.map((menu) => (
+          <button
+            key={menu.id}
+            type="button"
+            className={`menubar-item ${appMenu?.id === menu.id ? 'active' : ''}`}
+            onClick={(event) => {
+              if (appMenu?.id === menu.id) {
+                setAppMenu(null);
+                return;
+              }
+              const rect = event.currentTarget.getBoundingClientRect();
+              setCtxMenu(null);
+              setAppMenu({ id: menu.id, x: rect.left, y: rect.bottom + 2 });
+            }}
+            onMouseEnter={(event) => {
+              if (appMenu && appMenu.id !== menu.id) {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setAppMenu({ id: menu.id, x: rect.left, y: rect.bottom + 2 });
+              }
+            }}
+          >
+            {menu.label}
+          </button>
+        ))}
+        <span className="spacer" />
+        <span className="menubar-hint">右键任意区域可使用快捷菜单</span>
+      </nav>
 
       {info?.providerStatus && (info.providerStatus.offline || info.providerStatus.degraded) && (
         <div
@@ -2630,7 +3495,13 @@ export default function App() {
                     切换
                   </button>
                 </div>
-                <div className="tree-scroll">
+                <div
+                  className="tree-scroll"
+                  onContextMenu={(event) => {
+                    if ((event.target as HTMLElement).closest('.tree-row')) return;
+                    openTreeContextMenu(event, null);
+                  }}
+                >
                   {tree.length === 0 ? (
                     <div className="empty-hint">{treeLoading ? '正在读取工作区…' : '工作区为空'}</div>
                   ) : (
@@ -2641,6 +3512,12 @@ export default function App() {
                       onOpen={(path) => void openFile(path)}
                       activeFile={activeFile}
                       changedFiles={changedFiles}
+                      selectedPath={selectedTreePath}
+                      onSelect={(path) => setSelectedTreePath(path)}
+                      onNodeContextMenu={(event, node) => {
+                        setSelectedTreePath(node.path);
+                        openTreeContextMenu(event, node);
+                      }}
                     />
                   )}
                 </div>
@@ -2670,6 +3547,20 @@ export default function App() {
                         type="button"
                         className={`change-row ${activeFile === file ? 'active' : ''}`}
                         onClick={() => void openFile(file)}
+                        onContextMenu={(event) =>
+                          openContextMenu(event, [
+                            { id: 'open', label: '打开文件', icon: 'file', onSelect: () => void openFile(file) },
+                            { sep: true },
+                            { id: 'copy-rel', label: '复制相对路径', icon: 'file', onSelect: () => void copyText(file) },
+                            { id: 'copy-abs', label: '复制绝对路径', icon: 'file', onSelect: () => void copyText(absPathOf(file)) },
+                            {
+                              id: 'reveal',
+                              label: '在资源管理器中显示',
+                              icon: 'folderOpen',
+                              onSelect: () => void revealFsEntry(file),
+                            },
+                          ])
+                        }
                         title={file}
                       >
                         <span className="change-dot" />
@@ -2748,6 +3639,7 @@ export default function App() {
                         type="button"
                         className="search-hit"
                         onClick={() => void openFile(hit.path, hit.startLine)}
+                        onContextMenu={(event) => searchHitMenu(event, hit)}
                       >
                         <div className="hit-head">
                           <span className={`file-glyph small ${fileClass(hit.path)}`}>{fileGlyph(hit.path)}</span>
@@ -2832,6 +3724,7 @@ export default function App() {
                                 type="button"
                                 className={`git-file ${active ? 'active' : ''}`}
                                 onClick={() => void openGitDiff(file, group.forceStaged)}
+                                onContextMenu={(event) => gitFileMenu(event, file, group.forceStaged)}
                                 title={`${file.path} · ${meta.label}（${file.code}）`}
                               >
                                 <span className={`git-status status-${file.status}`}>{meta.letter}</span>
@@ -2894,7 +3787,11 @@ export default function App() {
                     sessions.map((session) => {
                       const active = session.id === activeSessionId;
                       return (
-                        <div key={session.id} className={`session-row ${active ? 'active' : ''}`}>
+                        <div
+                          key={session.id}
+                          className={`session-row ${active ? 'active' : ''}`}
+                          onContextMenu={(event) => sessionContextMenu(event, session, active)}
+                        >
                           <button
                             type="button"
                             className="session-main"
@@ -3022,6 +3919,41 @@ export default function App() {
                       key={path}
                       className={`tab ${activeFile === path ? 'active' : ''}`}
                       onClick={() => void openFile(path)}
+                      onContextMenu={(event) => {
+                        const others = openTabs.filter((item) => item !== path);
+                        openContextMenu(event, [
+                          { id: 'close', label: '关闭', icon: 'close', shortcut: 'Ctrl+W', onSelect: () => closeTab(path) },
+                          {
+                            id: 'close-others',
+                            label: '关闭其他标签',
+                            disabled: others.length === 0,
+                            onSelect: () => {
+                              for (const other of others) closeTab(other);
+                            },
+                          },
+                          {
+                            id: 'close-all',
+                            label: '关闭全部标签',
+                            onSelect: () => {
+                              for (const item of openTabs) closeTab(item);
+                            },
+                          },
+                          { sep: true },
+                          { id: 'copy-rel', label: '复制相对路径', icon: 'file', onSelect: () => void copyText(path) },
+                          {
+                            id: 'copy-abs',
+                            label: '复制绝对路径',
+                            icon: 'file',
+                            onSelect: () => void copyText(absPathOf(path)),
+                          },
+                          {
+                            id: 'reveal',
+                            label: '在资源管理器中显示',
+                            icon: 'folderOpen',
+                            onSelect: () => void revealFsEntry(path),
+                          },
+                        ]);
+                      }}
                       title={path}
                     >
                       <span className={`file-glyph small ${fileClass(path)}`}>{fileGlyph(path)}</span>
@@ -3109,7 +4041,10 @@ export default function App() {
                     )}
                   </div>
                 </div>
-                <div className={`editor-body ${isEditing ? 'editing' : ''}`}>
+                <div
+                  className={`editor-body ${isEditing ? 'editing' : ''}`}
+                  onContextMenu={(event) => openEditorContextMenu(event)}
+                >
                   {activeFile && files[activeFile] !== undefined ? (
                     isEditing ? (
                       <div className="editor-edit">
@@ -3253,7 +4188,21 @@ export default function App() {
                   ) : (
                     <div className="output-view">
                       {events.slice(-120).map((ev, index) => (
-                        <div key={`${ev.seq ?? index}-${index}`} className="output-row">
+                        <div
+                          key={`${ev.seq ?? index}-${index}`}
+                          className="output-row"
+                          onContextMenu={(event) =>
+                            openContextMenu(event, [
+                              {
+                                id: 'copy-event',
+                                label: '复制事件 JSON',
+                                icon: 'file',
+                                onSelect: () => void copyText(JSON.stringify(ev, null, 2)),
+                              },
+                              { id: 'copy-type', label: '复制事件类型', icon: 'blocks', onSelect: () => void copyText(ev.type) },
+                            ])
+                          }
+                        >
                           <span className="out-seq">#{ev.seq ?? '-'}</span>
                           <span className={`out-type type-${ev.type.replace(/\./g, '-')}`}>{ev.type}</span>
                           <span className="out-data">{JSON.stringify(ev.data ?? {}).slice(0, 180)}</span>
@@ -3422,7 +4371,7 @@ export default function App() {
                   </div>
                 </div>
               )}
-              <div className="composer">
+              <div className="composer" onContextMenu={(event) => composerContextMenu(event)}>
                 <ComposerEditor
                   ref={composerRef}
                   disabled={busy}
@@ -3560,6 +4509,82 @@ export default function App() {
         current={info?.workspaceRoot}
         onClose={() => setPickerOpen(false)}
         onSelect={switchWorkspace}
+      />
+      {helpDialog && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setHelpDialog(null);
+          }}
+        >
+          <div className="help-dialog" role="dialog" aria-modal="true" aria-label={helpDialog === 'shortcuts' ? '快捷键说明' : '关于 Loom'}>
+            <div className="dir-picker-head">
+              <span className="dir-picker-title">
+                <Icon name={helpDialog === 'shortcuts' ? 'command' : 'sparkle'} size={14} />
+                {helpDialog === 'shortcuts' ? '快捷键说明' : '关于 Loom'}
+              </span>
+              <button type="button" className="icon-btn tiny" onClick={() => setHelpDialog(null)} title="关闭">
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+            {helpDialog === 'shortcuts' ? (
+              <div className="help-body">
+                {[
+                  ['Ctrl + Shift + N', '新建会话'],
+                  ['Ctrl + K', '检索代码'],
+                  ['Ctrl + B', '切换侧栏'],
+                  ['Ctrl + J', '切换底部面板'],
+                  ['Ctrl + L', '聚焦输入框'],
+                  ['Ctrl + S', '保存当前编辑文件'],
+                  ['Ctrl + W', '关闭当前标签'],
+                  ['Ctrl + Shift + Enter', '接受全部变更'],
+                  ['F2', '重命名选中的文件/目录'],
+                  ['Delete', '删除选中的文件/目录'],
+                  ['F5', '刷新文件树与 Git 状态'],
+                  ['Esc', '关闭菜单 / 停止运行中的任务'],
+                  ['Enter / Shift + Enter', '发送消息 / 换行（输入框）'],
+                  ['/ 或 @', '在输入框中插入文件、Skill、MCP 块'],
+                ].map(([key, desc]) => (
+                  <div key={key} className="help-row">
+                    <kbd>{key}</kbd>
+                    <span>{desc}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="help-body">
+                <div className="help-about-title">Loom · Coding Agent</div>
+                <p className="help-about-text">
+                  本地优先的 AI 编码工作台：文件检索、受控编辑、审批门、终端、MCP 工具、Skill 预加载与可审计运行记录。
+                </p>
+                <div className="help-row">
+                  <kbd>工作区</kbd>
+                  <span>{info?.workspaceRoot ?? '-'}</span>
+                </div>
+                <div className="help-row">
+                  <kbd>沙箱</kbd>
+                  <span>{info?.sandbox ?? '-'}</span>
+                </div>
+                <div className="help-row">
+                  <kbd>模型</kbd>
+                  <span>{info?.provider ?? '-'}</span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      <ContextMenu
+        menu={
+          appMenu
+            ? { x: appMenu.x, y: appMenu.y, items: appMenus.find((menu) => menu.id === appMenu.id)?.items ?? [] }
+            : ctxMenu
+        }
+        onClose={() => {
+          setAppMenu(null);
+          setCtxMenu(null);
+        }}
       />
     </div>
   );

@@ -42,6 +42,7 @@ import {
   readSkill,
 } from './infrastructure/block-sources.ts';
 import { extractBlockMarkers, parseUserBlocks } from './domain/blocks.ts';
+import { createEntry, deleteEntry, renameEntry, revealEntry } from './infrastructure/workspace-ops.ts';
 import { readAuditRecords } from './infrastructure/audit-reader.ts';
 import { readGitDiff, readGitStatus } from './infrastructure/git.ts';
 import { MemoryFileRepository } from './infrastructure/memory-file-repository.ts';
@@ -693,6 +694,10 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     listSkills: () => listSkills(scope.root),
     readSkill: (name) => readSkill(scope.root, name),
     listMcpServers: () => listMcpServers(effectiveSettings),
+    createEntry: (input, kind) => createEntry(scope.root, input, kind),
+    renameEntry: (input, newName) => renameEntry(scope.root, input, newName),
+    deleteEntry: (input) => deleteEntry(scope.root, input),
+    revealEntry: (input) => revealEntry(scope.root, input),
     isBusy: () => busy,
     isSwitchingSession: () => switchingSession,
     setSwitchingSession: (value) => {

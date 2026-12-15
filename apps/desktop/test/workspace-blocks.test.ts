@@ -257,3 +257,64 @@ test('UI 桥接服务：目录浏览、工作区切换与输入块接口', async
     }
   });
 });
+
+test('UI 桥接服务：工作区文件新建/重命名/删除与越界拒绝', async () => {
+  await withTempDir(async (outer) => {
+    const root = path.join(outer, 'proj');
+    await fs.mkdir(root, { recursive: true });
+    const handle = await startUiServer({
+      workspaceRoot: root,
+      port: 0,
+      provider: recordingProvider([]),
+      indexDir: path.join(outer, '.index'),
+      checkpointDir: path.join(outer, '.checkpoints'),
+      settingsPath: path.join(outer, 'settings.json'),
+      sessionsDir: path.join(outer, '.sessions'),
+    });
+    const post = async (url: string, body: unknown): Promise<{ status: number; data: Record<string, unknown> }> => {
+      const res = await fetch(`${handle.url}${url}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, data: (await res.json().catch(() => ({}))) as Record<string, unknown> };
+    };
+    try {
+      const created = await post('/api/fs/create', { path: 'notes/new.md', kind: 'file' });
+      assert.equal(created.status, 404);
+      const madeDir = await post('/api/fs/create', { path: 'notes', kind: 'dir' });
+      assert.equal(madeDir.status, 200);
+      assert.equal(madeDir.data.path, 'notes');
+      const createdFile = await post('/api/fs/create', { path: 'notes/new.md', kind: 'file' });
+      assert.equal(createdFile.status, 200);
+      assert.equal(await fs.readFile(path.join(root, 'notes', 'new.md'), 'utf8'), '');
+
+      const duplicate = await post('/api/fs/create', { path: 'notes/new.md', kind: 'file' });
+      assert.equal(duplicate.status, 409);
+
+      const renamed = await post('/api/fs/rename', { path: 'notes/new.md', newName: 'renamed.md' });
+      assert.equal(renamed.status, 200);
+      assert.equal(renamed.data.to, 'notes/renamed.md');
+      assert.equal(await fs.readFile(path.join(root, 'notes', 'renamed.md'), 'utf8'), '');
+
+      const badName = await post('/api/fs/rename', { path: 'notes/renamed.md', newName: '../evil.md' });
+      assert.equal(badName.status, 400);
+
+      const escape = await post('/api/fs/create', { path: '../escape.txt', kind: 'file' });
+      assert.equal(escape.status, 403);
+
+      const sensitive = await post('/api/fs/create', { path: '.env', kind: 'file' });
+      assert.equal(sensitive.status, 403);
+
+      const deleted = await post('/api/fs/delete', { path: 'notes/renamed.md' });
+      assert.equal(deleted.status, 200);
+      await assert.rejects(() => fs.access(path.join(root, 'notes', 'renamed.md')));
+
+      const deletedDir = await post('/api/fs/delete', { path: 'notes' });
+      assert.equal(deletedDir.status, 200);
+      await assert.rejects(() => fs.access(path.join(root, 'notes')));
+    } finally {
+      await handle.close();
+    }
+  });
+});
