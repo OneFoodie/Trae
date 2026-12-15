@@ -1,4 +1,5 @@
 import type { AnyLoomEvent } from '@loom/protocol';
+import type { AuthDatabase } from '../domain/auth.ts';
 import type { PartialSettings } from '../domain/settings.ts';
 import type { SessionMeta } from '../domain/sessions.ts';
 import type {
@@ -6,6 +7,24 @@ import type {
   TerminalInfo,
   TerminalSubscribeResult,
 } from '../domain/terminal.ts';
+
+/** 应用端口：本地账号与会话持久化。 */
+export interface AuthRepository {
+  load(): Promise<AuthDatabase>;
+  save(db: AuthDatabase): Promise<void>;
+}
+
+/** 应用端口：密码哈希与校验（由基础设施层提供加盐慢哈希实现）。 */
+export interface PasswordHasher {
+  hash(password: string): Promise<{ salt: string; hash: string }>;
+  verify(password: string, salt: string, hash: string): Promise<boolean>;
+}
+
+/** 应用端口：会话 token 生成与摘要（落盘只保存哈希）。 */
+export interface TokenFactory {
+  createToken(): string;
+  hashToken(token: string): string;
+}
 
 /** 应用端口：设置持久化由基础设施层实现（文件/内存/远端配置中心均可替换）。 */
 export interface SettingsRepository {

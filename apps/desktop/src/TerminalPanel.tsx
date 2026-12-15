@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
-import { api } from './api';
+import { api, apiFetch, notifyUnauthorized } from './api';
 import { Icon } from './icons';
 
 interface TerminalInfo {
@@ -64,7 +64,7 @@ export function TerminalPanel({ fontSize = 12 }: { fontSize?: number }) {
   const sendResize = useCallback(() => {
     const term = termRef.current;
     if (!term || !startedRef.current) return;
-    void fetch(api('/api/terminal/resize'), {
+    void apiFetch('/api/terminal/resize', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ cols: term.cols, rows: term.rows }),
@@ -85,7 +85,7 @@ export function TerminalPanel({ fontSize = 12 }: { fontSize?: number }) {
       setStatus('connecting');
       setMessage(null);
       try {
-        const res = await fetch(api(restart ? '/api/terminal/restart' : '/api/terminal/start'), {
+        const res = await apiFetch(restart ? '/api/terminal/restart' : '/api/terminal/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ cols: term.cols, rows: term.rows }),
@@ -144,11 +144,12 @@ export function TerminalPanel({ fontSize = 12 }: { fontSize?: number }) {
       inputChainRef.current = inputChainRef.current
         .then(async () => {
           try {
-            const res = await fetch(api('/api/terminal/input'), {
+            const res = await apiFetch('/api/terminal/input', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ data }),
             });
+            if (res.status === 401) notifyUnauthorized();
             if (res.status === 409) setStatus('exited');
           } catch {
             // 桥接服务暂不可达时忽略，SSE 重连后继续。
@@ -201,9 +202,7 @@ export function TerminalPanel({ fontSize = 12 }: { fontSize?: number }) {
   useEffect(() => {
     if (!sessionId) return;
     let closed = false;
-    const source = new EventSource(
-      api(`/api/terminal/stream?sessionId=${encodeURIComponent(sessionId)}`),
-    );
+    const source = new EventSource(api(`/api/terminal/stream?sessionId=${encodeURIComponent(sessionId)}`));
     source.onmessage = (event) => {
       if (closed || !termRef.current) return;
       let payload: StreamPayload;

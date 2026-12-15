@@ -35,6 +35,7 @@ test('UI 桥接服务：ask_user 提问事件经 /api/question 回答后继续�
   const handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     provider,
     indexDir: path.join(root, '.index'),
     checkpointDir: path.join(root, '.checkpoints'),
@@ -110,6 +111,7 @@ test('@ 引用解析与注入：文件引用进入 S6 上下文，敏感文件�
   const handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     provider,
     indexDir: path.join(root, '.index'),
     checkpointDir: path.join(root, '.checkpoints'),
@@ -144,6 +146,7 @@ test('UI 桥接服务：项目记忆读取、保存与删除接口', async () =>
   const handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     indexDir: path.join(root, '.index'),
     checkpointDir: path.join(root, '.checkpoints'),
     settingsPath: path.join(root, '.loom-settings.json'),
@@ -193,6 +196,7 @@ test('UI 桥接服务：state/search/task/file/undo 接口与向量搜索配置'
   const handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     indexDir,
     checkpointDir,
     settingsPath: path.join(root, '.loom-settings.json'),
@@ -350,6 +354,7 @@ test('UI 桥接服务：Git 状态与差异接口', async () => {
   const handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     indexDir: path.join(base, 'index'),
     checkpointDir: path.join(base, 'checkpoints'),
     settingsPath: path.join(base, 'settings.json'),
@@ -455,6 +460,7 @@ test('UI 桥接服务：终端会话接口、SSE 快照与来源校验', async (
   const handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     indexDir: path.join(root, '.index'),
     checkpointDir: path.join(root, '.checkpoints'),
     terminal,
@@ -682,6 +688,7 @@ test('UI 桥接服务：设置读写接口与密钥脱敏', async () => {
   const handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     indexDir: path.join(base, 'index'),
     checkpointDir: path.join(base, 'checkpoints'),
     settingsPath,
@@ -829,6 +836,7 @@ test('UI 桥接服务：治理中心接口返回沙箱、策略拒绝与审计�
   const handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     provider,
     indexDir: path.join(base, 'index'),
     checkpointDir: path.join(base, 'checkpoints'),
@@ -939,6 +947,7 @@ test('UI 桥接服务：多会话历史新建、切换、重命名、删除与�
   let handle = await startUiServer({
     workspaceRoot: root,
     port: 0,
+    auth: false,
     provider,
     indexDir: path.join(base, 'index'),
     checkpointDir: path.join(base, 'checkpoints'),
@@ -1118,6 +1127,7 @@ test('UI 桥接服务：多会话历史新建、切换、重命名、删除与�
     handle = await startUiServer({
       workspaceRoot: root,
       port: 0,
+    auth: false,
       provider,
       indexDir: path.join(base, 'index'),
       checkpointDir: path.join(base, 'checkpoints'),

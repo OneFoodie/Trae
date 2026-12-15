@@ -92,11 +92,16 @@ export class ToolRegistry {
   }
 
   /** 常驻工具 + 已激活的长尾工具；在 tool_search 描述中附带长尾目录（一行一个）。 */
-  specs(active: ReadonlySet<string> = new Set()): ModelToolSpec[] {
-    const deferredCatalog = this.deferredTools()
+  specs(
+    active: ReadonlySet<string> = new Set(),
+    filter?: (def: ToolDef) => boolean,
+  ): ModelToolSpec[] {
+    const visible = filter ? this.all().filter(filter) : this.all();
+    const deferredCatalog = visible
+      .filter((def) => this.deferredNames.has(def.name))
       .map((def) => `- ${def.name}: ${def.title} — ${def.description.split(/[。；\n]/)[0]?.slice(0, 80) ?? ''}`)
       .join('\n');
-    return this.all()
+    return visible
       .filter((def) => !this.deferredNames.has(def.name) || active.has(def.name))
       .map((def) => {
         const spec = toModelSpec(def);

@@ -48,6 +48,21 @@ export function isAllowedApiOrigin(origin: string | undefined): boolean {
   }
 }
 
+/** 从请求中提取登录 token：优先 Authorization: Bearer，其次 x-loom-token，最后 SSE 的 ?token=。 */
+export function extractAuthToken(req: IncomingMessage, url?: URL): string | undefined {
+  const header = req.headers.authorization;
+  if (typeof header === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    if (match?.[1]?.trim()) return match[1].trim();
+  }
+  const custom = req.headers['x-loom-token'];
+  const customValue = Array.isArray(custom) ? custom[0] : custom;
+  if (typeof customValue === 'string' && customValue.trim().length > 0) return customValue.trim();
+  const queryToken = url?.searchParams.get('token');
+  if (typeof queryToken === 'string' && queryToken.trim().length > 0) return queryToken.trim();
+  return undefined;
+}
+
 export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));

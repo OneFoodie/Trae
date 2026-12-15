@@ -129,6 +129,8 @@ test('UI 桥接服务：目录浏览、工作区切换与输入块接口', async
     const handle = await startUiServer({
       workspaceRoot: rootA,
       port: 0,
+      auth: false,
+      workspaceHistoryPath: path.join(outer, '.workspaces.json'),
       provider: recordingProvider(captured),
       indexDir: path.join(outer, '.index'),
       checkpointDir: path.join(outer, '.checkpoints'),
@@ -265,6 +267,8 @@ test('UI 桥接服务：工作区文件新建/重命名/删除与越界拒绝', 
     const handle = await startUiServer({
       workspaceRoot: root,
       port: 0,
+      auth: false,
+      workspaceHistoryPath: path.join(outer, '.workspaces.json'),
       provider: recordingProvider([]),
       indexDir: path.join(outer, '.index'),
       checkpointDir: path.join(outer, '.checkpoints'),

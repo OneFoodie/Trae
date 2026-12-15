@@ -86,6 +86,8 @@ export interface EventMap {
     displayText?: string;
     /** 用户消息内嵌的技能 / MCP 块，供消息列表还原块展示。 */
     blocks?: Array<{ kind: 'skill' | 'mcp'; value: string }>;
+    /** 运行模式：Agent 默认 / Chat 只读 / Builder 直接实现。 */
+    mode?: string;
   };
   'skill.loaded': {
     name: string;

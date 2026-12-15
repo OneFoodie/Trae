@@ -11,7 +11,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
-import { api, isTauri } from './api';
+import { api, getSavedUsername, isTauri, notifyUnauthorized, setAuthToken } from './api';
 import {
   ComposerEditor,
   type ComposerEditorHandle,
@@ -19,6 +19,10 @@ import {
   type SkillOption,
 } from './ComposerEditor';
 import { ContextMenu, type ContextMenuItem, type ContextMenuRequest } from './ContextMenu';
+import { AppDialogHost, confirmDialog, promptDialog } from './dialogs';
+import { LoginScreen } from './LoginScreen';
+import { OnboardingFrame } from './OnboardingFrame';
+import { WorkspacePicker } from './WorkspacePicker';
 import {
   closeAppWindow,
   isAppWindowMaximized,
@@ -86,6 +90,7 @@ interface UiCard {
   input?: unknown;
   outcome?: string;
   todo?: TodoItem[];
+  mode?: string;
 }
 
 type SidebarTab = 'explorer' | 'search' | 'git' | 'sessions';
@@ -106,12 +111,6 @@ const TYPES = new Set([
   'Record', 'string', 'number', 'String', 'Number', 'Boolean', 'void', 'int', 'float', 'double',
   'bool', 'char', 'byte', 'usize', 'i32', 'u32', 'Result', 'Option',
 ]);
-
-const SUGGESTIONS = [
-  '解释 @src/auth.ts 中的 verifyPassword',
-  '检查 @src/auth.ts 的潜在问题与边界条件',
-  '为 verifyPassword 补充单元测试并运行',
-];
 
 function baseName(path: string): string {
   const parts = path.split(/[\\/]/);
@@ -458,6 +457,7 @@ function deriveCards(events: LoomEvent[]): UiCard[] {
           kind: 'user',
           text,
           ...(blocks.length > 0 ? { blocks } : {}),
+          ...(typeof d.mode === 'string' && d.mode.length > 0 ? { mode: d.mode } : {}),
         });
         break;
       }
@@ -1067,6 +1067,13 @@ export default function App() {
   const [info, setInfo] = useState<StateResponse | null>(null);
   const [events, setEvents] = useState<LoomEvent[]>([]);
   const [ready, setReady] = useState(false);
+  const [authStatus, setAuthStatus] = useState<{
+    hasAccount: boolean;
+    authenticated: boolean;
+    username: string | null;
+  } | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [bootAttempt, setBootAttempt] = useState(0);
   const [prompt, setPrompt] = useState('');
   const [busy, setBusy] = useState(false);
   const [answered, setAnswered] = useState<Record<string, boolean>>({});
@@ -1133,6 +1140,7 @@ export default function App() {
   const eventsRef = useRef<LoomEvent[]>([]);
   const filesRef = useRef<Record<string, string>>({});
   const draftsRef = useRef<Record<string, string>>({});
+  const editHistoryRef = useRef<Record<string, { stack: string[]; index: number; lastPushAt: number }>>({});
   const activeFileRef = useRef<string | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
@@ -1181,6 +1189,10 @@ export default function App() {
   const refreshState = useCallback(async () => {
     try {
       const res = await fetch(api('/api/state'));
+      if (res.status === 401) {
+        notifyUnauthorized();
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as StateResponse;
       setInfo(data);
@@ -1262,9 +1274,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!ready || !sidebarOpen || sidebarTab !== 'git') return;
+    if (!ready || !info?.workspaceRoot || !sidebarOpen || sidebarTab !== 'git') return;
     void refreshGit();
-  }, [ready, sidebarOpen, sidebarTab, refreshGit]);
+  }, [ready, info?.workspaceRoot, sidebarOpen, sidebarTab, refreshGit]);
 
   const refreshSessions = useCallback(async () => {
     const reqId = ++sessionsReqRef.current;
@@ -1287,9 +1299,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!ready || !sidebarOpen || sidebarTab !== 'sessions') return;
+    if (!ready || !info?.workspaceRoot || !sidebarOpen || sidebarTab !== 'sessions') return;
     void refreshSessions();
-  }, [ready, sidebarOpen, sidebarTab, refreshSessions]);
+  }, [ready, info?.workspaceRoot, sidebarOpen, sidebarTab, refreshSessions]);
 
   const applySessionState = useCallback((state: StateResponse) => {
     setInfo(state);
@@ -1373,6 +1385,94 @@ export default function App() {
     [applySessionState, refreshTree, refreshGit, refreshSessions],
   );
 
+  const resetWorkspaceState = useCallback(() => {
+    setReady(false);
+    setInfo(null);
+    setEvents([]);
+    setBusy(false);
+    setSessions([]);
+    setTree([]);
+    setExpandedDirs({});
+    setChangedFiles({});
+    setOpenTabs([]);
+    setActiveFile(null);
+    setFiles({});
+    setDrafts({});
+    setEditingFile(null);
+    setGitStatus(null);
+    setGitDiff(null);
+    setSearchQuery('');
+    setSearchResults([]);
+    setSkills([]);
+    setMcpServers([]);
+    setSettingsOpen(false);
+    setGovernanceOpen(false);
+    setPickerOpen(false);
+    setAppMenu(null);
+    setCtxMenu(null);
+    setHelpDialog(null);
+  }, []);
+
+  const handleAuthenticated = useCallback(
+    async (payload: { username: string; token: string }) => {
+      setAuthStatus({ hasAccount: true, authenticated: true, username: payload.username });
+      setBootError(null);
+      setNotice(null);
+      try {
+        const res = await fetch(api('/api/state'));
+        if (res.status === 401) {
+          notifyUnauthorized();
+          return;
+        }
+        if (!res.ok) return;
+        const data = (await res.json()) as StateResponse;
+        setInfo(data);
+        setEvents(data.events ?? []);
+        setBusy(data.busy);
+        setReady(true);
+        if (data.workspaceRoot) {
+          await refreshTree();
+          void refreshGit();
+          void refreshSessions();
+        }
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [refreshTree, refreshGit, refreshSessions],
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await fetch(api('/api/auth/logout'), { method: 'POST' });
+    } catch {
+      // 即使登出请求失败也清理本地登录态
+    }
+    setAuthToken(null);
+    setAuthStatus((prev) => ({
+      hasAccount: prev?.hasAccount ?? true,
+      authenticated: false,
+      username: null,
+    }));
+    resetWorkspaceState();
+    setNotice(null);
+  }, [resetWorkspaceState]);
+
+  useEffect(() => {
+    const onUnauthorized = (): void => {
+      setAuthToken(null);
+      setAuthStatus((prev) => ({
+        hasAccount: prev?.hasAccount ?? true,
+        authenticated: false,
+        username: null,
+      }));
+      resetWorkspaceState();
+      setNotice('登录已过期，请重新登录');
+    };
+    window.addEventListener('loom:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('loom:unauthorized', onUnauthorized);
+  }, [resetWorkspaceState]);
+
   const createSession = useCallback(async () => {
     if (switchingSession) return;
     setSwitchingSession(true);
@@ -1435,7 +1535,13 @@ export default function App() {
   const renameSession = useCallback(
     async (session: SessionSummary) => {
       if (switchingSession) return;
-      const next = window.prompt('重命名会话', session.title);
+      const next = await promptDialog({
+        title: '重命名会话',
+        label: '会话标题',
+        defaultValue: session.title,
+        confirmText: '重命名',
+        validate: (value) => (value.trim().length === 0 ? '会话标题不能为空' : null),
+      });
       if (next === null) return;
       const title = next.trim();
       if (title.length === 0) {
@@ -1475,7 +1581,16 @@ export default function App() {
   const deleteSession = useCallback(
     async (session: SessionSummary) => {
       if (switchingSession) return;
-      if (!window.confirm(`删除会话「${session.title}」及其历史记录？`)) return;
+      if (
+        !(await confirmDialog({
+          title: '删除会话',
+          message: `删除会话「${session.title}」及其历史记录？`,
+          confirmText: '删除',
+          danger: true,
+        }))
+      ) {
+        return;
+      }
       setSwitchingSession(true);
       setNotice(null);
       try {
@@ -1510,16 +1625,39 @@ export default function App() {
     const maxAttempts = isTauri ? 40 : 3;
     const connect = async (attempt: number): Promise<void> => {
       try {
+        const statusRes = await fetch(api('/api/auth/status'));
+        if (!statusRes.ok) throw new Error(`HTTP ${statusRes.status}`);
+        const status = (await statusRes.json()) as {
+          hasAccount: boolean;
+          authenticated: boolean;
+          username: string | null;
+        };
+        if (cancelled) return;
+        setBootError(null);
+        if (!status.authenticated) {
+          setAuthStatus(status);
+          setReady(false);
+          return;
+        }
         const res = await fetch(api('/api/state'));
+        if (res.status === 401) {
+          notifyUnauthorized();
+          return;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as StateResponse;
         if (cancelled) return;
+        setAuthStatus(status);
         setInfo(data);
         setEvents(data.events ?? []);
         setBusy(data.busy);
         setReady(true);
         setNotice(null);
-        void refreshTree();
+        if (data.workspaceRoot) {
+          void refreshTree();
+          void refreshGit();
+          void refreshSessions();
+        }
       } catch (err) {
         if (cancelled) return;
         if (attempt < maxAttempts) {
@@ -1527,11 +1665,11 @@ export default function App() {
           timer = window.setTimeout(() => void connect(attempt + 1), 500);
         } else {
           const reason = err instanceof Error ? err.message : String(err);
-          setNotice(
-            isTauri
-              ? `无法连接本地桥接服务: ${reason}（安装版需设置 LOOM_PROJECT_ROOT 指向 Loom 项目目录并安装 Node 依赖）`
-              : `无法连接本地桥接服务: ${reason}`,
-          );
+          const message = isTauri
+            ? `无法连接本地桥接服务: ${reason}（安装版需设置 LOOM_PROJECT_ROOT 指向 Loom 项目目录并安装 Node 依赖）`
+            : `无法连接本地桥接服务: ${reason}`;
+          setNotice(message);
+          setBootError(message);
         }
       }
     };
@@ -1540,10 +1678,10 @@ export default function App() {
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [refreshTree]);
+  }, [refreshTree, refreshGit, refreshSessions, bootAttempt]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !info?.workspaceRoot) return;
     const last = eventsRef.current.at(-1);
     const since = last?.seq ?? 0;
     const source = new EventSource(api(`/api/events?sinceSeq=${since}`));
@@ -1640,7 +1778,7 @@ export default function App() {
       }
     };
     return () => source.close();
-  }, [ready, info?.sessionId, refreshState, refreshTree, refreshGit, refreshSessions, fetchFileText]);
+  }, [ready, info?.workspaceRoot, info?.sessionId, refreshState, refreshTree, refreshGit, refreshSessions, fetchFileText]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1728,13 +1866,39 @@ export default function App() {
   }, [events]);
 
   const problems = useMemo(() => {
-    const list: Array<{ key: string; title: string; detail: string }> = [];
+    const callTools = new Map<string, { tool: string; input: Record<string, unknown> }>();
+    for (const ev of events) {
+      if (ev.type !== 'tool.call') continue;
+      const callId = String(ev.data.callId ?? '');
+      if (!callId) continue;
+      const input =
+        ev.data.input && typeof ev.data.input === 'object' && !Array.isArray(ev.data.input)
+          ? (ev.data.input as Record<string, unknown>)
+          : {};
+      callTools.set(callId, { tool: String(ev.data.tool ?? ''), input });
+    }
+    const list: Array<{ key: string; title: string; detail: string; file?: string; line?: number }> = [];
     events.forEach((ev, index) => {
       const d = ev.data ?? {};
       if (ev.type === 'error') {
         list.push({ key: `err-${index}`, title: String(d.code ?? 'ERROR'), detail: String(d.message ?? '') });
       } else if (ev.type === 'tool.result' && d.ok === false) {
-        list.push({ key: `tool-${index}`, title: '工具执行失败', detail: String(d.summary ?? '') });
+        const call = callTools.get(String(d.callId ?? ''));
+        const input = call?.input ?? {};
+        const file =
+          typeof input.path === 'string'
+            ? input.path
+            : typeof input.file === 'string'
+              ? input.file
+              : undefined;
+        const rawLine = typeof input.line === 'number' ? input.line : undefined;
+        list.push({
+          key: `tool-${index}`,
+          title: `工具执行失败${call?.tool ? ` · ${call.tool}` : ''}`,
+          detail: String(d.summary ?? ''),
+          ...(file ? { file } : {}),
+          ...(rawLine && rawLine > 0 ? { line: rawLine } : {}),
+        });
       }
     });
     return list;
@@ -1755,7 +1919,7 @@ export default function App() {
       const res = await fetch(api('/api/task'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt: text }),
+        body: JSON.stringify({ prompt: text, mode: agentMode }),
       });
       if (!res.ok) {
         const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -1769,7 +1933,7 @@ export default function App() {
       void refreshTree();
       void refreshSessions();
     }
-  }, [prompt, busy, reviewLocked, tr, refreshState, refreshTree, refreshSessions]);
+  }, [prompt, busy, reviewLocked, tr, agentMode, refreshState, refreshTree, refreshSessions]);
 
   const post = useCallback(async (url: string, body?: unknown): Promise<unknown> => {
     try {
@@ -1886,7 +2050,7 @@ export default function App() {
   }, [searchQuery]);
 
   const openFile = useCallback(
-    async (rel: string, line?: number) => {
+    async (rel: string, line?: number, review = false) => {
       if (rel.length === 0) return;
       let text = filesRef.current[rel];
       if (text === undefined) {
@@ -1896,16 +2060,37 @@ export default function App() {
         setFiles((prev) => ({ ...prev, [rel]: fetched }));
       }
       setOpenTabs((prev) => (prev.includes(rel) ? prev : [...prev, rel]));
-      if (rel !== activeFileRef.current || line !== undefined) setEditingFile(null);
       gitDiffReqRef.current += 1;
       setGitDiff(null);
       setActiveFile(rel);
       setActiveLine(line ?? null);
+      if (review) {
+        // 从编辑卡片进入内联 diff 审阅时保留只读对比视图，可随时切回编辑。
+        setShowInlineDiff(true);
+        setEditingFile(null);
+        return;
+      }
+      // 编辑器默认进入可编辑状态：自动准备草稿与撤销历史。
+      setShowInlineDiff(false);
+      if (draftsRef.current[rel] === undefined) {
+        const nextDrafts = { ...draftsRef.current, [rel]: text };
+        draftsRef.current = nextDrafts;
+        setDrafts(nextDrafts);
+      }
+      if (!editHistoryRef.current[rel]) {
+        editHistoryRef.current[rel] = {
+          stack: [draftsRef.current[rel] ?? text],
+          index: 0,
+          lastPushAt: 0,
+        };
+      }
+      setEditingFile(rel);
     },
     [fetchFileText],
   );
 
   const clearDraft = useCallback((rel: string) => {
+    delete editHistoryRef.current[rel];
     if (draftsRef.current[rel] === undefined) return;
     const next = { ...draftsRef.current };
     delete next[rel];
@@ -1913,10 +2098,20 @@ export default function App() {
     setDrafts(next);
   }, []);
 
-  const closeTab = useCallback((rel: string) => {
+  const closeTab = useCallback(async (rel: string) => {
     const draft = draftsRef.current[rel];
     const dirty = draft !== undefined && draft !== filesRef.current[rel];
-    if (dirty && !window.confirm(`放弃对 ${rel} 的未保存修改？`)) return;
+    if (
+      dirty &&
+      !(await confirmDialog({
+        title: '放弃未保存修改',
+        message: `放弃对 ${rel} 的未保存修改？`,
+        confirmText: '放弃修改',
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     clearDraft(rel);
     setEditingFile((prev) => (prev === rel ? null : prev));
     setOpenTabs((prev) => {
@@ -1939,14 +2134,32 @@ export default function App() {
       draftsRef.current = next;
       setDrafts(next);
     }
+    if (!editHistoryRef.current[rel]) {
+      editHistoryRef.current[rel] = {
+        stack: [draftsRef.current[rel] ?? current],
+        index: 0,
+        lastPushAt: 0,
+      };
+    }
+    setShowInlineDiff(false);
     setEditingFile(rel);
     setActiveLine(null);
   }, []);
 
-  const cancelEdit = useCallback((rel: string) => {
+  const cancelEdit = useCallback(async (rel: string) => {
     const draft = draftsRef.current[rel];
     const dirty = draft !== undefined && draft !== filesRef.current[rel];
-    if (dirty && !window.confirm(`放弃对 ${rel} 的未保存修改？`)) return;
+    if (
+      dirty &&
+      !(await confirmDialog({
+        title: '放弃未保存修改',
+        message: `放弃对 ${rel} 的未保存修改？`,
+        confirmText: '放弃修改',
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     clearDraft(rel);
     setEditingFile((prev) => (prev === rel ? null : prev));
   }, [clearDraft]);
@@ -1955,7 +2168,42 @@ export default function App() {
     const next = { ...draftsRef.current, [rel]: value };
     draftsRef.current = next;
     setDrafts(next);
+    const history =
+      editHistoryRef.current[rel] ??
+      { stack: [filesRef.current[rel] ?? ''], index: 0, lastPushAt: 0 };
+    const current = history.stack[history.index];
+    if (current === value) return;
+    const now = Date.now();
+    const stack = history.stack.slice(0, history.index + 1);
+    if (stack.length > 1 && now - history.lastPushAt < 600) {
+      stack[stack.length - 1] = value;
+    } else {
+      stack.push(value);
+    }
+    if (stack.length > 200) stack.shift();
+    editHistoryRef.current[rel] = { stack, index: stack.length - 1, lastPushAt: now };
   }, []);
+
+  const applyDraftHistory = useCallback((rel: string, direction: -1 | 1) => {
+    const history = editHistoryRef.current[rel];
+    if (!history) return;
+    const nextIndex = history.index + direction;
+    if (nextIndex < 0 || nextIndex >= history.stack.length) return;
+    history.index = nextIndex;
+    history.lastPushAt = 0;
+    const value = history.stack[nextIndex] ?? '';
+    const next = { ...draftsRef.current, [rel]: value };
+    draftsRef.current = next;
+    setDrafts(next);
+  }, []);
+
+  const undoDraft = useCallback(() => {
+    if (activeFile && editingFile === activeFile) applyDraftHistory(activeFile, -1);
+  }, [activeFile, editingFile, applyDraftHistory]);
+
+  const redoDraft = useCallback(() => {
+    if (activeFile && editingFile === activeFile) applyDraftHistory(activeFile, 1);
+  }, [activeFile, editingFile, applyDraftHistory]);
 
   const saveFile = useCallback(async (rel: string) => {
     const text = draftsRef.current[rel];
@@ -1963,7 +2211,7 @@ export default function App() {
     const normalized = text.replace(/\r\n/g, '\n');
     if (filesRef.current[rel] === normalized) {
       clearDraft(rel);
-      setEditingFile((prev) => (prev === rel ? null : prev));
+      editHistoryRef.current[rel] = { stack: [normalized], index: 0, lastPushAt: 0 };
       return;
     }
     setSaving(true);
@@ -1984,7 +2232,7 @@ export default function App() {
       const latest = draftsRef.current[rel];
       if (latest === undefined || latest.replace(/\r\n/g, '\n') === normalized) {
         clearDraft(rel);
-        setEditingFile((prev) => (prev === rel ? null : prev));
+        editHistoryRef.current[rel] = { stack: [normalized], index: 0, lastPushAt: 0 };
       }
       void refreshTree();
       void refreshGit();
@@ -2009,9 +2257,21 @@ export default function App() {
   const onEditorKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (!activeFile) return;
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      const mod = event.ctrlKey || event.metaKey;
+      if (mod && event.key.toLowerCase() === 's') {
         event.preventDefault();
         if (!saving) void saveFile(activeFile);
+        return;
+      }
+      if (mod && event.key.toLowerCase() === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) redoDraft();
+        else undoDraft();
+        return;
+      }
+      if (mod && event.key.toLowerCase() === 'y') {
+        event.preventDefault();
+        redoDraft();
         return;
       }
       if (event.key === 'Tab') {
@@ -2029,10 +2289,10 @@ export default function App() {
       }
       if (event.key === 'Escape') {
         event.preventDefault();
-        cancelEdit(activeFile);
+        void cancelEdit(activeFile);
       }
     },
-    [activeFile, saving, saveFile, updateDraft, cancelEdit],
+    [activeFile, saving, saveFile, updateDraft, cancelEdit, undoDraft, redoDraft],
   );
 
   const toggleDir = useCallback((path: string) => {
@@ -2072,6 +2332,26 @@ export default function App() {
   const activeDirty =
     activeFile !== null && drafts[activeFile] !== undefined && drafts[activeFile] !== files[activeFile];
   const draftLineCount = isEditing ? draftValue.split('\n').length : 0;
+  const activeHistory = activeFile ? editHistoryRef.current[activeFile] : undefined;
+  const canUndoDraft = isEditing && (activeHistory?.index ?? 0) > 0;
+  const canRedoDraft =
+    isEditing && activeHistory !== undefined && activeHistory.index < activeHistory.stack.length - 1;
+
+  const suggestions = useMemo(() => {
+    const list: string[] = [];
+    if (activeFile) {
+      list.push(`解释 @${activeFile} 的核心实现`);
+      list.push(`检查 @${activeFile} 的潜在问题与边界条件`);
+    }
+    const firstFile = filePaths[0];
+    if (firstFile && firstFile !== activeFile) {
+      list.push(`梳理当前工程结构并解释 @${firstFile}`);
+    }
+    list.push('梳理当前工程的结构与入口');
+    list.push('检查当前工程潜在问题并给出改进建议');
+    list.push('为当前工程补充关键单元测试');
+    return [...new Set(list)].slice(0, 4);
+  }, [activeFile, filePaths]);
 
   const openContextMenu = useCallback((event: ReactMouseEvent, items: ContextMenuItem[]) => {
     event.preventDefault();
@@ -2083,8 +2363,27 @@ export default function App() {
 
   const copyText = useCallback(async (text: string, label = '已复制') => {
     try {
-      await navigator.clipboard.writeText(text);
-      setNotice(label);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        setNotice(label);
+        return;
+      }
+    } catch {
+      // 剪贴板 API 不可用时退回到隐蔽 textarea + execCommand
+    }
+    try {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.left = '-9999px';
+      area.style.top = '0';
+      document.body.appendChild(area);
+      area.focus();
+      area.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(area);
+      setNotice(ok ? label : '复制失败：剪贴板不可用');
     } catch {
       setNotice('复制失败：剪贴板不可用');
     }
@@ -2102,10 +2401,13 @@ export default function App() {
 
   const createFsEntry = useCallback(
     async (parentRel: string, kind: 'file' | 'dir') => {
-      const name = window.prompt(
-        kind === 'dir' ? '新建文件夹名称' : '新建文件名称（可包含相对路径）',
-        kind === 'dir' ? 'new-folder' : 'untitled.md',
-      );
+      const name = await promptDialog({
+        title: kind === 'dir' ? '新建文件夹' : '新建文件',
+        label: kind === 'dir' ? '文件夹名称' : '文件名称（可包含相对路径）',
+        defaultValue: kind === 'dir' ? 'new-folder' : 'untitled.md',
+        confirmText: '创建',
+        validate: (value) => (value.trim().length === 0 ? '名称不能为空' : null),
+      });
       const trimmed = name?.trim();
       if (!trimmed) return;
       const rel = parentRel ? `${parentRel.replace(/\/+$/, '')}/${trimmed}` : trimmed;
@@ -2122,7 +2424,13 @@ export default function App() {
   const renameFsEntry = useCallback(
     async (rel: string) => {
       const base = rel.split('/').pop() ?? rel;
-      const next = window.prompt('重命名', base);
+      const next = await promptDialog({
+        title: '重命名',
+        label: `重命名 ${base}`,
+        defaultValue: base,
+        confirmText: '重命名',
+        validate: (value) => (value.trim().length === 0 ? '名称不能为空' : null),
+      });
       const newName = next?.trim();
       if (!newName || newName === base) return;
       const result = await post('/api/fs/rename', { path: rel, newName });
@@ -2151,7 +2459,16 @@ export default function App() {
 
   const deleteFsEntry = useCallback(
     async (rel: string) => {
-      if (!window.confirm(`确定删除 ${rel} 吗？此操作不可恢复。`)) return;
+      if (
+        !(await confirmDialog({
+          title: '删除文件/目录',
+          message: `确定删除 ${rel} 吗？此操作不可恢复。`,
+          confirmText: '删除',
+          danger: true,
+        }))
+      ) {
+        return;
+      }
       const result = await post('/api/fs/delete', { path: rel });
       if (result === null) return;
       setOpenTabs((prev) => prev.filter((p) => p !== rel && !p.startsWith(`${rel}/`)));
@@ -2774,6 +3091,12 @@ export default function App() {
           },
         },
         { sep: true },
+        {
+          id: 'logout',
+          label: `退出登录（${authStatus?.username ?? '当前用户'}）`,
+          icon: 'user',
+          onSelect: () => void handleLogout(),
+        },
         { id: 'quit', label: '退出', icon: 'close', onSelect: () => void closeAppWindow() },
       ],
     },
@@ -2786,10 +3109,10 @@ export default function App() {
           label: '撤销',
           icon: 'undo',
           shortcut: 'Ctrl+Z',
-          disabled: !(activeFile && isEditing),
+          disabled: !canUndoDraft,
           onSelect: () => {
+            undoDraft();
             editorRef.current?.focus();
-            document.execCommand('undo');
           },
         },
         {
@@ -2797,10 +3120,10 @@ export default function App() {
           label: '重做',
           icon: 'refresh',
           shortcut: 'Ctrl+Y',
-          disabled: !(activeFile && isEditing),
+          disabled: !canRedoDraft,
           onSelect: () => {
+            redoDraft();
             editorRef.current?.focus();
-            document.execCommand('redo');
           },
         },
         { sep: true },
@@ -2976,8 +3299,7 @@ export default function App() {
               type="button"
               className="ghost-sm"
               onClick={() => {
-                setShowInlineDiff(true);
-                void openFile(card.file ?? '', hunks[0]?.newStart);
+                void openFile(card.file ?? '', hunks[0]?.newStart, true);
               }}
             >
               <Icon name="code" size={11} />
@@ -3130,6 +3452,9 @@ export default function App() {
                   </span>
                 ))}
               </div>
+            )}
+            {card.mode && card.mode !== 'Agent' && (
+              <span className={`user-mode-chip mode-${card.mode.toLowerCase()}`}>{card.mode}</span>
             )}
             {card.text ? <span className="user-bubble-text">{card.text}</span> : null}
           </div>
@@ -3286,6 +3611,74 @@ export default function App() {
       },
     },
   ];
+
+  if (!authStatus) {
+    return (
+      <>
+        <OnboardingFrame badge="启动中">
+          <div className="auth-screen">
+            <div className="auth-card auth-boot">
+              {bootError ? (
+                <>
+                  <div className="auth-banner error" role="alert">
+                    <Icon name="alert" size={13} />
+                    <span>{bootError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-primary auth-submit"
+                    onClick={() => {
+                      setBootError(null);
+                      setBootAttempt((value) => value + 1);
+                    }}
+                  >
+                    重试
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="spinner" />
+                  <p>正在连接本地桥接服务…</p>
+                </>
+              )}
+            </div>
+          </div>
+        </OnboardingFrame>
+        <AppDialogHost />
+      </>
+    );
+  }
+
+  if (!authStatus.authenticated) {
+    return (
+      <>
+        <LoginScreen
+          hasAccount={authStatus.hasAccount}
+          defaultUsername={getSavedUsername() || authStatus.username || ''}
+          connectionError={bootError}
+          onRetry={() => {
+            setBootError(null);
+            setBootAttempt((value) => value + 1);
+          }}
+          onAuthenticated={(payload) => void handleAuthenticated(payload)}
+        />
+        <AppDialogHost />
+      </>
+    );
+  }
+
+  if (!info?.workspaceRoot) {
+    return (
+      <>
+        <WorkspacePicker
+          username={authStatus.username ?? getSavedUsername()}
+          onSelectWorkspace={switchWorkspace}
+          onLogout={() => void handleLogout()}
+        />
+        <AppDialogHost />
+      </>
+    );
+  }
 
   return (
     <div className="app">
@@ -3619,16 +4012,7 @@ export default function App() {
                 {searchResults.length === 0 ? (
                   <div className="search-empty">
                     <p>融合词法、语法结构、调用图与向量语义，再由小模型重排结果。</p>
-                    <button
-                      type="button"
-                      className="example-chip"
-                      onClick={() => {
-                        setSearchQuery('verifyPassword');
-                        void runSearch('verifyPassword');
-                      }}
-                    >
-                      试试：verifyPassword
-                    </button>
+                    <p className="search-empty-hint">输入符号、文件名或语义描述后按 Enter 检索当前工程。</p>
                   </div>
                 ) : (
                   <div className="search-results">
@@ -4016,7 +4400,7 @@ export default function App() {
                         </button>
                       </>
                     )}
-                    {activeFile && inlineEdit && inlineEdit.hunks.length > 0 && !isEditing && (
+                    {activeFile && inlineEdit && inlineEdit.hunks.length > 0 && (
                       <button
                         type="button"
                         className={`ghost-sm inline-diff-toggle ${showInlineDiff ? 'active' : ''}`}
@@ -4046,7 +4430,16 @@ export default function App() {
                   onContextMenu={(event) => openEditorContextMenu(event)}
                 >
                   {activeFile && files[activeFile] !== undefined ? (
-                    isEditing ? (
+                    showInlineDiff && inlineEdit ? (
+                      <InlineDiffView
+                        callId={inlineEdit.callId}
+                        file={inlineEdit.file}
+                        hunks={inlineEdit.hunks}
+                        hunkStates={hunkStates}
+                        onKeep={keepHunk}
+                        onReject={(callId, file, index, hunk) => void rejectHunk(callId, file, index, hunk)}
+                      />
+                    ) : isEditing ? (
                       <div className="editor-edit">
                         <div className="edit-gutter" ref={gutterRef} aria-hidden="true">
                           {Array.from({ length: draftLineCount }, (_, index) => (
@@ -4071,15 +4464,6 @@ export default function App() {
                           aria-label={`编辑 ${activeFile}`}
                         />
                       </div>
-                    ) : showInlineDiff && inlineEdit ? (
-                      <InlineDiffView
-                        callId={inlineEdit.callId}
-                        file={inlineEdit.file}
-                        hunks={inlineEdit.hunks}
-                        hunkStates={hunkStates}
-                        onKeep={keepHunk}
-                        onReject={(callId, file, index, hunk) => void rejectHunk(callId, file, index, hunk)}
-                      />
                     ) : (
                       <CodeViewer path={activeFile} text={files[activeFile]!} activeLine={activeLine} />
                     )
@@ -4216,11 +4600,21 @@ export default function App() {
                   ) : (
                     <div className="problems-view">
                       {problems.map((item) => (
-                        <div key={item.key} className="problem-row">
+                        <button
+                          key={item.key}
+                          type="button"
+                          className={`problem-row ${item.file ? 'clickable' : ''}`}
+                          title={item.file ? `打开 ${item.file}` : '点击复制错误详情'}
+                          onClick={() => {
+                            if (item.file) void openFile(item.file, item.line);
+                            else void copyText(item.detail, '已复制错误详情');
+                          }}
+                        >
                           <Icon name="alert" size={13} />
                           <span className="problem-title">{item.title}</span>
                           <span className="problem-detail">{item.detail}</span>
-                        </div>
+                          {item.file && <span className="problem-file">{item.file}</span>}
+                        </button>
                       ))}
                     </div>
                   ))}
@@ -4289,7 +4683,7 @@ export default function App() {
                   <h3>今天想构建什么？</h3>
                   <p>我可以检索整个代码库、解释实现、修改代码并运行校验。</p>
                   <div className="suggestion-list">
-                    {SUGGESTIONS.map((suggestion) => (
+                    {suggestions.map((suggestion) => (
                       <button
                         key={suggestion}
                         type="button"
@@ -4391,6 +4785,14 @@ export default function App() {
                     <button
                       type="button"
                       className="mode-chip"
+                      disabled={busy}
+                      title={
+                        agentMode === 'Chat'
+                          ? 'Chat：只读解释与分析，不修改文件或执行命令'
+                          : agentMode === 'Builder'
+                            ? 'Builder：直接落地实现并运行校验'
+                            : 'Agent：默认完整读写与执行能力'
+                      }
                       onClick={() =>
                         setAgentMode((prev) => (prev === 'Agent' ? 'Chat' : prev === 'Chat' ? 'Builder' : 'Agent'))
                       }
@@ -4446,11 +4848,20 @@ export default function App() {
 
       <footer className="statusbar">
         <div className="status-left">
-          <span className="status-item">
+          <button
+            type="button"
+            className="status-item status-btn"
+            title="切换到源代码管理"
+            onClick={() => {
+              setSidebarOpen(true);
+              setSidebarTab('git');
+              void refreshGit();
+            }}
+          >
             <Icon name="branch" size={12} />
-            main
-          </span>
-          <span className="status-item" title={info?.workspaceRoot}>
+            {gitStatus?.branch ?? '未检测分支'}
+          </button>
+          <span className="status-item" title={info?.workspaceRoot ?? ''}>
             <Icon name="folder" size={11} />
             {workspaceName}
           </span>
@@ -4570,6 +4981,10 @@ export default function App() {
                   <kbd>模型</kbd>
                   <span>{info?.provider ?? '-'}</span>
                 </div>
+                <div className="help-row">
+                  <kbd>账号</kbd>
+                  <span>{authStatus?.username ?? '-'}</span>
+                </div>
               </div>
             )}
           </div>
@@ -4586,6 +5001,7 @@ export default function App() {
           setCtxMenu(null);
         }}
       />
+      <AppDialogHost />
     </div>
   );
 }

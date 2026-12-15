@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -24,11 +24,30 @@ async function realpathOrSelf(target: string): Promise<string> {
   }
 }
 
-/** 解析允许浏览的根：显式配置优先（path.delimiter 分隔），默认用户目录 + 当前工作区所在盘符。 */
-export function resolveFsRoots(explicit: string | undefined, workspaceRoot: string): string[] {
+/**
+ * 解析允许浏览的根：显式配置优先（path.delimiter 分隔）；
+ * 默认用户目录 + 本机所有盘符根目录（Windows）或根目录（POSIX），便于选择任意本地工程目录。
+ */
+export function resolveFsRoots(explicit: string | undefined, workspaceRoot?: string): string[] {
   const raw = (explicit ?? '').trim();
-  const driveRoot = path.parse(path.resolve(workspaceRoot)).root;
-  const candidates = raw.length > 0 ? raw.split(path.delimiter) : [os.homedir(), driveRoot];
+  let candidates: string[];
+  if (raw.length > 0) {
+    candidates = raw.split(path.delimiter);
+  } else {
+    candidates = [os.homedir()];
+    if (process.platform === 'win32') {
+      for (let code = 65; code <= 90; code += 1) {
+        const drive = `${String.fromCharCode(code)}:\\`;
+        if (existsSync(drive)) candidates.push(drive);
+      }
+    } else {
+      candidates.push('/');
+    }
+  }
+  if (raw.length === 0 && workspaceRoot) {
+    const driveRoot = path.parse(path.resolve(workspaceRoot)).root;
+    if (!candidates.includes(driveRoot)) candidates.push(driveRoot);
+  }
   const roots: string[] = [];
   for (const candidate of candidates) {
     const trimmed = candidate.trim();

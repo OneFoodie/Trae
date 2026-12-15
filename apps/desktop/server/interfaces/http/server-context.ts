@@ -12,9 +12,11 @@ import type { GovernanceReport } from '../../domain/governance.ts';
 import type { GitDiffResult, GitStatusResult } from '../../domain/git.ts';
 import type { SessionMeta, SessionTitleSource } from '../../domain/sessions.ts';
 import type { SettingsService } from '../../application/settings-service.ts';
+import type { AuthService } from '../../application/auth-service.ts';
 import type { MemoryService } from '../../application/memory-service.ts';
 import type { SessionRepository, TerminalPort } from '../../application/ports.ts';
 import type { FsListing } from '../../domain/fs-browser.ts';
+import type { RecentWorkspace } from '../../domain/workspace-history.ts';
 import type { McpServerInfo, SkillInfo } from '../../domain/blocks.ts';
 
 export interface SessionSummaryDto {
@@ -29,13 +31,15 @@ export interface SessionSummaryDto {
 export interface UiStateSnapshot {
   sessionId: string;
   sessionTitle: string;
-  workspaceRoot: string;
+  workspaceRoot: string | null;
   workspaceName: string;
+  /** 尚未选择工程目录时为 true，前端显示工程目录选择页。 */
+  needsWorkspace: boolean;
   provider: string;
   providerStatus: ProviderStatus;
   promptVersion: string;
   roles: unknown;
-  sandbox: SandboxTier;
+  sandbox: SandboxTier | '-';
   search: { vector: string; rerank: string | null; embedding: string };
   summaryModel: string | null;
   state: SessionState;
@@ -52,10 +56,13 @@ export interface UiStateSnapshot {
 export interface UiHttpContext {
   /** 当前工作区根目录（切换工作区后会变化，实现为 getter）。 */
   readonly workspaceRoot: string;
+  /** 是否已经选择了工程目录。 */
+  hasWorkspace(): boolean;
   staticDir: string;
   sessionsDir: string;
   auditDir: string;
   settingsService: SettingsService;
+  authService: AuthService;
   readonly memoryService: MemoryService;
   sessions: SessionRepository;
   readonly terminals: TerminalPort;
@@ -75,6 +82,8 @@ export interface UiHttpContext {
   listDirectories(requested?: string): Promise<FsListing>;
   /** 切换工作区并重建作用域，返回新状态快照。 */
   switchWorkspace(target: string): Promise<UiStateSnapshot>;
+  /** 最近选择过的工程目录（按最近使用排序）。 */
+  listRecentWorkspaces(): Promise<RecentWorkspace[]>;
   listSkills(): Promise<SkillInfo[]>;
   readSkill(name: string): Promise<{ info: SkillInfo; content: string }>;
   listMcpServers(): McpServerInfo[];
@@ -93,7 +102,7 @@ export interface UiHttpContext {
   broadcastEvent(event: unknown): void;
   activateSession(meta: SessionMeta): Promise<void>;
   auditLogPathFor(sessionId: string): string;
-  startTask(prompt: string): Promise<RunTaskResult>;
+  startTask(prompt: string, mode?: string): Promise<RunTaskResult>;
   resumeTask(): Promise<RunTaskResult>;
   stopTask(): void;
   getGovernanceReport(): Promise<GovernanceReport>;

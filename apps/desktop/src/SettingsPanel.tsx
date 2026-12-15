@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
+import { confirmDialog } from './dialogs';
 import { Icon } from './icons';
 import { UpdateSection } from './UpdateSection';
 import {
@@ -291,7 +292,16 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
   }, [memory]);
 
   const deleteMemory = useCallback(async () => {
-    if (!window.confirm('确定清空并删除项目记忆 .loom/memory.md？')) return;
+    if (
+      !(await confirmDialog({
+        title: '清空项目记忆',
+        message: '确定清空并删除项目记忆 .loom/memory.md？',
+        confirmText: '删除',
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     setMemorySaving(true);
     setMemoryNotice(null);
     try {
@@ -321,9 +331,19 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
     return (Object.keys(form) as Array<keyof FormState>).some((key) => form[key] !== initial.form[key]);
   }, [form, fontSize, locale, mcpServersText, clearKeys, keys]);
 
-  const handleClose = useCallback(() => {
+  const handleClose = useCallback(async () => {
     if (saving) return;
-    if (isDirty() && !window.confirm('放弃未保存的设置修改？')) return;
+    if (
+      isDirty() &&
+      !(await confirmDialog({
+        title: '放弃修改',
+        message: '放弃未保存的设置修改？',
+        confirmText: '放弃修改',
+        danger: true,
+      }))
+    ) {
+      return;
+    }
     onClose();
   }, [saving, isDirty, onClose]);
 

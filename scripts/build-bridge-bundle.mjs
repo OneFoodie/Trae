@@ -167,10 +167,6 @@ async function main() {
   await copyKoffi();
   await copyWebTreeSitter();
   await copyTreeSitterWasms();
-  await copyIfExists(
-    path.join(repoRoot, 'examples', 'sample-repo'),
-    path.join(outRoot, 'workspace'),
-  );
 
   const ptyPrebuilds = await exists(path.join(outRoot, 'node_modules', 'node-pty', 'prebuilds'))
     ? (await readdir(path.join(outRoot, 'node_modules', 'node-pty', 'prebuilds'), { withFileTypes: true }))

@@ -47,8 +47,9 @@ export interface SearchResult {
 export interface StateResponse {
   sessionId: string;
   sessionTitle?: string;
-  workspaceRoot: string;
+  workspaceRoot: string | null;
   workspaceName?: string;
+  needsWorkspace?: boolean;
   provider: string;
   providerStatus?: {
     provider: string;

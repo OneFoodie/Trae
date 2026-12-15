@@ -46,6 +46,11 @@ export async function handleFsRoutes(
     return true;
   }
 
+  if (req.method === 'GET' && pathname === '/api/workspace/recent') {
+    sendJson(res, 200, { items: await ctx.listRecentWorkspaces() });
+    return true;
+  }
+
   if (req.method === 'POST' && pathname === '/api/workspace/switch') {
     if (ctx.isBusy()) {
       sendJson(res, 409, { error: '当前有任务在运行，请等待完成后再切换工作区' });

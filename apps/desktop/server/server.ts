@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,6 +31,7 @@ import { buildGovernanceReport } from './domain/governance.ts';
 import { resolveSettings, type EffectiveSettings } from './domain/settings.ts';
 import { deriveSessionTitle, reconstructHistory, type SessionMeta } from './domain/sessions.ts';
 import { resolvePromptReferences } from './application/prompt-reference-resolver.ts';
+import { AuthService } from './application/auth-service.ts';
 import { MemoryService } from './application/memory-service.ts';
 import { SettingsService } from './application/settings-service.ts';
 import type { TerminalPort } from './application/ports.ts';
@@ -42,19 +43,23 @@ import {
   readSkill,
 } from './infrastructure/block-sources.ts';
 import { extractBlockMarkers, parseUserBlocks } from './domain/blocks.ts';
+import { applyModeDirective, isReadOnlyMode, normalizeAgentMode } from './domain/agent-mode.ts';
 import { createEntry, deleteEntry, renameEntry, revealEntry } from './infrastructure/workspace-ops.ts';
 import { readAuditRecords } from './infrastructure/audit-reader.ts';
 import { readGitDiff, readGitStatus } from './infrastructure/git.ts';
 import { MemoryFileRepository } from './infrastructure/memory-file-repository.ts';
+import { FileAuthRepository, NodePasswordHasher, NodeTokenFactory } from './infrastructure/auth-store.ts';
+import { WorkspaceHistoryStore } from './infrastructure/workspace-history.ts';
 import { SessionStore } from './infrastructure/session-store.ts';
 import { FileSettingsRepository, loadSettingsFile } from './infrastructure/settings-file-store.ts';
 import { TerminalManager } from './infrastructure/terminal.ts';
-import { isAllowedApiOrigin, sendJson, serveStatic } from './interfaces/http/http-utils.ts';
+import { extractAuthToken, isAllowedApiOrigin, sendJson, serveStatic } from './interfaces/http/http-utils.ts';
 import type {
   SessionSummaryDto,
   UiHttpContext,
   UiStateSnapshot,
 } from './interfaces/http/server-context.ts';
+import { handleAuthRoutes } from './interfaces/http/routes/auth-routes.ts';
 import { handleGitRoutes } from './interfaces/http/routes/git-routes.ts';
 import { handleGovernanceRoutes } from './interfaces/http/routes/governance-routes.ts';
 import { handleSessionRoutes } from './interfaces/http/routes/session-routes.ts';
@@ -76,28 +81,36 @@ export interface StartUiServerOptions {
   terminal?: TerminalManager;
   settingsPath?: string;
   sessionsDir?: string;
+  /** 本地账号存储文件（默认 ~/.loom/auth.json）。 */
+  authPath?: string;
+  /** 是否启用服务端登录鉴权（默认 true；仅测试可关闭）。 */
+  auth?: boolean;
+  /** 最近工程目录存储文件（默认 ~/.loom/workspaces.json）。 */
+  workspaceHistoryPath?: string;
 }
 
 export interface UiServerHandle {
   port: number;
   url: string;
-  workspaceRoot: string;
+  workspaceRoot: string | null;
   close: () => Promise<void>;
 }
 
-/** 解析工作区：优先显式参数/env；否则在 cwd 与项目根目录下依次寻找 examples/sample-repo。 */
-export function resolveWorkspaceRoot(explicit?: string): string {
-  const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
-  const candidates: string[] = [];
-  if (explicit) candidates.push(path.resolve(explicit));
-  candidates.push(path.resolve(process.cwd(), 'examples/sample-repo'));
-  candidates.push(path.resolve(projectRoot, 'examples/sample-repo'));
-  candidates.push(path.resolve(projectRoot));
-  candidates.push(process.cwd());
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+/**
+ * 解析工作区：只接受显式参数或 LOOM_UI_REPO 且必须是已存在的目录；
+ * 不再回退到 examples/sample-repo、项目根或 cwd，未指定时由用户在启动界面选择。
+ */
+export function resolveWorkspaceRoot(explicit?: string): string | undefined {
+  const raw = explicit?.trim();
+  if (!raw) return undefined;
+  const resolved = path.resolve(raw);
+  try {
+    if (existsSync(resolved) && statSync(resolved).isDirectory()) return resolved;
+  } catch {
+    // 忽略不可访问路径，继续按未指定处理
   }
-  return process.cwd();
+  console.warn(`[ui][workspace] 指定的工作区不存在或不是目录，已忽略: ${resolved}`);
+  return undefined;
 }
 
 function loadEnvFile(filePath: string): void {
@@ -198,6 +211,21 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     options.settingsPath ??
     process.env.LOOM_SETTINGS_FILE ??
     path.join(os.homedir(), '.loom', 'settings.json');
+  const authEnabled = options.auth !== false;
+  const authPath =
+    options.authPath ??
+    process.env.LOOM_AUTH_FILE ??
+    path.join(os.homedir(), '.loom', 'auth.json');
+  const authService = new AuthService(
+    new FileAuthRepository(authPath),
+    new NodePasswordHasher(),
+    new NodeTokenFactory(),
+  );
+  const workspaceHistory = new WorkspaceHistoryStore(
+    options.workspaceHistoryPath ??
+      process.env.LOOM_WORKSPACES_FILE ??
+      path.join(os.homedir(), '.loom', 'workspaces.json'),
+  );
   const effectiveSettings = resolveSettings(await loadSettingsFile(settingsPath), process.env);
   const settingsService = new SettingsService(
     new FileSettingsRepository(settingsPath),
@@ -351,7 +379,21 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     target.searchStack.vectorStore.close?.();
   };
 
-  let scope = await createWorkspaceScope(initialWorkspaceRoot);
+  /** 未选择工程目录时 scope/runtime 为空，由前端工程目录选择页触发 switchWorkspace 懒创建。 */
+  let scope: WorkspaceScope | undefined;
+  let runtime: AgentRuntime | undefined;
+  let activeMeta: SessionMeta | undefined;
+  let sessionId = '';
+  let unsubscribeBus: (() => void) | undefined;
+
+  const requireScope = (): WorkspaceScope => {
+    if (!scope) throw new Error('尚未选择工程目录');
+    return scope;
+  };
+  const requireRuntime = (): AgentRuntime => {
+    if (!runtime) throw new Error('尚未选择工程目录');
+    return runtime;
+  };
 
   let busy = false;
   let switchingSession = false;
@@ -408,9 +450,10 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
   const sandboxTier =
     envTierRaw === 'A' || envTierRaw === 'B' || envTierRaw === 'C' ? envTierRaw : undefined;
   const buildRuntime = async (sid: string): Promise<AgentRuntime> => {
+    const currentScope = requireScope();
     const history = reconstructHistory(await sessions.readEvents(sid));
     return new AgentRuntime({
-      workspaceRoot: scope.root,
+      workspaceRoot: currentScope.root,
       provider,
       sessionId: sid,
       approval,
@@ -425,9 +468,11 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       ...(criticRunner ? { critic: criticRunner } : {}),
       ...(history.length > 0 ? { initialHistory: history } : {}),
       ...(summarizer ? { summarizer } : {}),
-      ...(scope.searchStack.searchReranker ? { searchReranker: scope.searchStack.searchReranker } : {}),
-      embeddingProvider: scope.searchStack.embeddingProvider,
-      vectorStore: scope.searchStack.vectorStore,
+      ...(currentScope.searchStack.searchReranker
+        ? { searchReranker: currentScope.searchStack.searchReranker }
+        : {}),
+      embeddingProvider: currentScope.searchStack.embeddingProvider,
+      vectorStore: currentScope.searchStack.vectorStore,
     });
   };
 
@@ -440,13 +485,20 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       handleSessionEvent(meta, event as { type: string; data?: Record<string, unknown> });
     });
 
-  const existingSessions = await sessions.list(scope.root);
-  let activeMeta: SessionMeta =
-    existingSessions.length > 0 ? existingSessions[0]! : await sessions.create({ workspaceRoot: scope.root });
-  let sessionId = activeMeta.id;
-  initialSessionId = sessionId;
-  let runtime = await buildRuntime(sessionId);
-  let unsubscribeBus: (() => void) | undefined = bindRuntime(runtime, activeMeta);
+  // 仅当显式传入工作区（测试/CLI）时启动即打开；生产桌面端不设默认，由用户选择工程目录。
+  if (initialWorkspaceRoot) {
+    const initialScope = await createWorkspaceScope(initialWorkspaceRoot);
+    scope = initialScope;
+    const existingSessions = await sessions.list(initialScope.root);
+    activeMeta =
+      existingSessions.length > 0
+        ? existingSessions[0]!
+        : await sessions.create({ workspaceRoot: initialScope.root });
+    sessionId = activeMeta.id;
+    initialSessionId = sessionId;
+    runtime = await buildRuntime(sessionId);
+    unsubscribeBus = bindRuntime(runtime, activeMeta);
+  }
 
   const closeEventStreams = (): void => {
     for (const client of sseClients) {
@@ -467,23 +519,29 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     sessionId = target.id;
     activeMeta = target;
     runtime = nextRuntime;
-    unsubscribeBus = bindRuntime(nextRuntime, activeMeta);
+    unsubscribeBus = bindRuntime(nextRuntime, target);
     previousUnsubscribe?.();
-    try {
-      await previousRuntime.close();
-    } catch (err) {
-      console.error('[ui][sessions] 关闭旧会话事件日志失败:', err instanceof Error ? err.message : String(err));
+    if (previousRuntime) {
+      try {
+        await previousRuntime.close();
+      } catch (err) {
+        console.error('[ui][sessions] 关闭旧会话事件日志失败:', err instanceof Error ? err.message : String(err));
+      }
     }
     closeEventStreams();
   };
 
   const switchWorkspace = async (target: string): Promise<UiStateSnapshot> => {
     const nextRoot = await resolveWorkspaceTarget(target, fsRoots);
-    if (nextRoot === scope.root) return snapshot();
+    if (scope && nextRoot === scope.root) return snapshot();
     if (busy) throw new Error('当前有任务在运行，请等待完成后再切换工作区');
     if (switchingSession) throw new Error('会话切换中，请稍候');
     switchingSession = true;
     const previousScope = scope;
+    const previousMeta = activeMeta;
+    const previousSessionId = sessionId;
+    const previousRuntime = runtime;
+    const previousUnsubscribe = unsubscribeBus;
     let nextScope: WorkspaceScope | undefined;
     let nextRuntime: AgentRuntime | undefined;
     let nextUnsubscribe: (() => void) | undefined;
@@ -495,19 +553,20 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       const meta = candidates.length > 0 ? candidates[0]! : await sessions.create({ workspaceRoot: nextRoot });
       nextRuntime = await buildRuntime(meta.id);
       nextUnsubscribe = bindRuntime(nextRuntime, meta);
-      const previousRuntime = runtime;
-      const previousUnsubscribe = unsubscribeBus;
       sessionId = meta.id;
       activeMeta = meta;
       runtime = nextRuntime;
       unsubscribeBus = nextUnsubscribe;
+      initialSessionId = meta.id;
       previousUnsubscribe?.();
-      try {
-        await previousRuntime.close();
-      } catch (err) {
-        console.error('[ui][workspace] 关闭旧运行时失败:', err instanceof Error ? err.message : String(err));
+      if (previousRuntime) {
+        try {
+          await previousRuntime.close();
+        } catch (err) {
+          console.error('[ui][workspace] 关闭旧运行时失败:', err instanceof Error ? err.message : String(err));
+        }
       }
-      disposeWorkspaceScope(previousScope);
+      if (previousScope) disposeWorkspaceScope(previousScope);
       for (const client of terminalClients) {
         try {
           client.end();
@@ -517,13 +576,20 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       }
       terminalClients.clear();
       closeEventStreams();
+      await workspaceHistory.record(nextRoot);
       broadcastEvent({
         type: 'workspace.switched',
         data: { workspaceRoot: nextRoot, sessionId: meta.id },
       });
       return snapshot();
     } catch (err) {
-      if (scope === nextScope) scope = previousScope;
+      if (scope === nextScope) {
+        scope = previousScope;
+        activeMeta = previousMeta;
+        sessionId = previousSessionId;
+        runtime = previousRuntime;
+        unsubscribeBus = previousUnsubscribe;
+      }
       nextUnsubscribe?.();
       if (nextRuntime) {
         try {
@@ -532,7 +598,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
           // ignore
         }
       }
-      if (nextScope) disposeWorkspaceScope(nextScope);
+      if (nextScope && nextScope !== previousScope) disposeWorkspaceScope(nextScope);
       throw err;
     } finally {
       switchingSession = false;
@@ -548,33 +614,61 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     workspaceRoot: meta.workspaceRoot,
   });
 
-  const snapshot = (): UiStateSnapshot => ({
-    sessionId,
-    sessionTitle: activeMeta.title,
-    workspaceRoot: scope.root,
-    workspaceName: path.basename(scope.root),
-    provider: provider.name,
-    providerStatus,
-    promptVersion: selectPromptVersion(sessionId),
-    roles: roleModels,
-    sandbox: runtime.sandbox.tier,
-    search: {
-      vector: scope.searchStack.vectorLabel,
-      rerank: scope.searchStack.rerankLabel ?? null,
-      embedding: scope.searchStack.embeddingProvider.name,
-    },
-    summaryModel: summarizer ? summaryModel : null,
-    state: runtime.currentState,
-    todo: runtime.todos,
-    busy,
-    canResume: runtime.hasResumableSession(),
-    events: runtime.events,
-  });
+  const snapshot = (): UiStateSnapshot => {
+    if (!scope || !runtime || !activeMeta) {
+      return {
+        sessionId: '',
+        sessionTitle: '',
+        workspaceRoot: null,
+        workspaceName: '',
+        needsWorkspace: true,
+        provider: provider.name,
+        providerStatus,
+        promptVersion: selectPromptVersion(''),
+        roles: roleModels,
+        sandbox: '-',
+        search: { vector: '-', rerank: null, embedding: '-' },
+        summaryModel: summarizer ? summaryModel : null,
+        state: 'idle',
+        todo: [],
+        busy,
+        canResume: false,
+        events: [],
+      };
+    }
+    return {
+      sessionId,
+      sessionTitle: activeMeta.title,
+      workspaceRoot: scope.root,
+      workspaceName: path.basename(scope.root),
+      needsWorkspace: false,
+      provider: provider.name,
+      providerStatus,
+      promptVersion: selectPromptVersion(sessionId),
+      roles: roleModels,
+      sandbox: runtime.sandbox.tier,
+      search: {
+        vector: scope.searchStack.vectorLabel,
+        rerank: scope.searchStack.rerankLabel ?? null,
+        embedding: scope.searchStack.embeddingProvider.name,
+      },
+      summaryModel: summarizer ? summaryModel : null,
+      state: runtime.currentState,
+      todo: runtime.todos,
+      busy,
+      canResume: runtime.hasResumableSession(),
+      events: runtime.events,
+    };
+  };
 
-  const startTask = async (prompt: string): Promise<RunTaskResult> => {
+  const startTask = async (prompt: string, modeRaw?: unknown): Promise<RunTaskResult> => {
+    const currentScope = requireScope();
+    const activeRuntime = requireRuntime();
+    if (!activeMeta) throw new Error('尚未选择工程目录');
+    const workspaceRoot = currentScope.root;
+    const mode = normalizeAgentMode(modeRaw);
     busy = true;
     activeController = new AbortController();
-    const activeRuntime = runtime;
     try {
       const markers = extractBlockMarkers(prompt);
       const blocks = parseUserBlocks(prompt);
@@ -582,11 +676,12 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       activeRuntime.bus.append(sessionId, 'user.message', {
         text: prompt,
         displayText: markers.text,
+        mode,
         ...(blocks.length > 0 ? { blocks } : {}),
       });
       for (const name of markers.skills) {
         try {
-          const skill = await readSkill(scope.root, name);
+          const skill = await readSkill(workspaceRoot, name);
           activeRuntime.bus.append(sessionId, 'skill.loaded', {
             name: skill.info.name,
             ok: true,
@@ -612,25 +707,27 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
             : { name, ok: false, error: '未配置该 MCP 服务器' },
         );
       }
-      const effectivePrompt = await composePromptWithBlocks(prompt, {
-        workspaceRoot: scope.root,
+      const composedPrompt = await composePromptWithBlocks(prompt, {
+        workspaceRoot,
         settings: effectiveSettings,
       });
+      const effectivePrompt = applyModeDirective(composedPrompt, mode);
       const classification = classifyTaskIntent(effectivePrompt);
       activeRuntime.bus.append(sessionId, 'task.classified', classification);
       const references = await resolvePromptReferences(markers.text, {
         workspace: activeRuntime.sandbox.workspace,
         searchSymbol: (query) => activeRuntime.codeIndex.search(query, { limit: 5 }),
         git: {
-          status: () => readGitStatus(scope.root),
+          status: () => readGitStatus(workspaceRoot),
           diff: (relPath, opts) =>
-            readGitDiff(scope.root, relPath, activeRuntime.sandbox.workspace, { staged: opts.staged }),
+            readGitDiff(workspaceRoot, relPath, activeRuntime.sandbox.workspace, { staged: opts.staged }),
         },
       });
       const result = await activeRuntime.runTask(effectivePrompt, {
         signal: activeController.signal,
         retrieval: classification.needsRetrieval,
         ...(references.length > 0 ? { references } : {}),
+        ...(isReadOnlyMode(mode) ? { readOnlyTools: true } : {}),
       });
       await flushMetaSaves();
       return result;
@@ -641,10 +738,11 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
   };
 
   const resumeTask = async (): Promise<RunTaskResult> => {
+    const activeRuntime = requireRuntime();
     busy = true;
     activeController = new AbortController();
     try {
-      const result = await runtime.resumeTask({ signal: activeController.signal });
+      const result = await activeRuntime.resumeTask({ signal: activeController.signal });
       await flushMetaSaves();
       return result;
     } finally {
@@ -659,18 +757,20 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
 
   const ctx: UiHttpContext = {
     get workspaceRoot() {
-      return scope.root;
+      return requireScope().root;
     },
+    hasWorkspace: () => scope !== undefined,
     staticDir,
     sessionsDir,
     auditDir,
     settingsService,
+    authService,
     get memoryService() {
-      return scope.memoryService;
+      return requireScope().memoryService;
     },
     sessions,
     get terminals() {
-      return scope.terminals;
+      return requireScope().terminals;
     },
     checkpoints,
     sseClients,
@@ -686,18 +786,22 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       providerStatus = provider.getStatus?.() ?? healthyStatus(provider.name);
       return providerStatus;
     },
-    getRuntime: () => runtime,
+    getRuntime: () => requireRuntime(),
     getSessionId: () => sessionId,
-    getActiveMeta: () => activeMeta,
+    getActiveMeta: () => {
+      if (!activeMeta) throw new Error('尚未选择工程目录');
+      return activeMeta;
+    },
     listDirectories: (requested) => listDirectories(requested, fsRoots),
     switchWorkspace,
-    listSkills: () => listSkills(scope.root),
-    readSkill: (name) => readSkill(scope.root, name),
+    listRecentWorkspaces: () => workspaceHistory.list(),
+    listSkills: () => listSkills(requireScope().root),
+    readSkill: (name) => readSkill(requireScope().root, name),
     listMcpServers: () => listMcpServers(effectiveSettings),
-    createEntry: (input, kind) => createEntry(scope.root, input, kind),
-    renameEntry: (input, newName) => renameEntry(scope.root, input, newName),
-    deleteEntry: (input) => deleteEntry(scope.root, input),
-    revealEntry: (input) => revealEntry(scope.root, input),
+    createEntry: (input, kind) => createEntry(requireScope().root, input, kind),
+    renameEntry: (input, newName) => renameEntry(requireScope().root, input, newName),
+    deleteEntry: (input) => deleteEntry(requireScope().root, input),
+    revealEntry: (input) => revealEntry(requireScope().root, input),
     isBusy: () => busy,
     isSwitchingSession: () => switchingSession,
     setSwitchingSession: (value) => {
@@ -710,12 +814,12 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     broadcastEvent,
     activateSession,
     auditLogPathFor,
-    startTask,
+    startTask: (prompt, mode) => startTask(prompt, mode),
     resumeTask,
     stopTask,
     getGovernanceReport: async () => {
       const currentSessionId = sessionId;
-      const currentRuntime = runtime;
+      const currentRuntime = requireRuntime();
       const auditFile = auditLogPathFor(currentSessionId);
       const auditRecords = await readAuditRecords(auditFile);
       return buildGovernanceReport({
@@ -727,9 +831,9 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
         auditFile,
       });
     },
-    readGitStatus: () => readGitStatus(scope.root),
+    readGitStatus: () => readGitStatus(requireScope().root),
     readGitDiff: (relPath, staged) =>
-      readGitDiff(scope.root, relPath, runtime.sandbox.workspace, { staged }),
+      readGitDiff(requireScope().root, relPath, requireRuntime().sandbox.workspace, { staged }),
   };
 
   const server = http.createServer((req, res) => {
@@ -747,13 +851,39 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       res.writeHead(204, {
         'access-control-allow-origin': '*',
         'access-control-allow-methods': 'GET,POST,OPTIONS',
-        'access-control-allow-headers': 'content-type',
+        'access-control-allow-headers': 'content-type, authorization, x-loom-token',
       });
       res.end();
       return;
     }
     const url = new URL(req.url ?? '/', 'http://localhost');
+    const { pathname } = url;
+    if (pathname.startsWith('/api/')) {
+      if (authEnabled && !pathname.startsWith('/api/auth/')) {
+        const token = extractAuthToken(req, url);
+        const username = await authService.authenticate(token);
+        if (!username) {
+          sendJson(res, 401, { error: '未登录或登录已过期' });
+          return;
+        }
+      }
+      const workspaceAllows = new Set([
+        '/api/state',
+        '/api/fs/list',
+        '/api/workspace/switch',
+        '/api/workspace/recent',
+      ]);
+      if (
+        !scope &&
+        !pathname.startsWith('/api/auth/') &&
+        !workspaceAllows.has(pathname)
+      ) {
+        sendJson(res, 409, { error: '尚未选择工程目录' });
+        return;
+      }
+    }
     const routes = [
+      handleAuthRoutes,
       handleWorkspaceRoutes,
       handleFsRoutes,
       handleGitRoutes,
@@ -784,7 +914,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     port,
     url: `http://${options.host ?? '127.0.0.1'}:${port}`,
     get workspaceRoot() {
-      return scope.root;
+      return scope?.root ?? null;
     },
     close: async () => {
       for (const client of sseClients) {
@@ -803,14 +933,14 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
         }
       }
       terminalClients.clear();
-      disposeWorkspaceScope(scope);
+      if (scope) disposeWorkspaceScope(scope);
       for (const finish of pendingApprovals.values()) finish({ approved: false });
       activeController?.abort();
       unsubscribeBus?.();
       unsubscribeBus = undefined;
       await flushMetaSaves();
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      await runtime.close();
+      if (runtime) await runtime.close();
     },
   };
 }
@@ -823,7 +953,7 @@ if (isDirectRun) {
   startUiServer({ workspaceRoot: process.env.LOOM_UI_REPO, port })
     .then((handle) => {
       console.log(`Loom UI: ${handle.url} （浏览器直接打开此地址）`);
-      console.log(`Loom API: ${handle.url}/api · repo=${handle.workspaceRoot}`);
+      console.log(`Loom API: ${handle.url}/api · repo=${handle.workspaceRoot ?? '(未选择工程目录)'}`);
     })
     .catch((err) => {
       console.error(err instanceof Error ? err.message : String(err));

@@ -36,7 +36,9 @@ export type IconName =
   | 'edit'
   | 'shield'
   | 'x'
-  | 'reader';
+  | 'reader'
+  | 'user'
+  | 'info';
 
 const ICONS: Record<IconName, ReactNode> = {
   explorer: (
@@ -171,6 +173,18 @@ const ICONS: Record<IconName, ReactNode> = {
     </>
   ),
   x: <path d="M6 6l12 12M18 6 6 18" />,
+  user: (
+    <>
+      <circle cx="12" cy="8" r="3.6" />
+      <path d="M4.8 20a7.2 7.2 0 0 1 14.4 0" />
+    </>
+  ),
+  info: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 11v5.5M12 7.6v.2" />
+    </>
+  ),
   reader: (
     <>
       <circle cx="8" cy="13.5" r="3.4" />

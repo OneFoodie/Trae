@@ -187,7 +187,6 @@ fn find_bundle_dir(resource_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn spawn_bridge(port: u16, resource_dir: Option<&Path>) -> io::Result<Child> {
-    let mut bundled_workspace: Option<PathBuf> = None;
     let mut cmd;
     if let Some(bundle_dir) = find_bundle_dir(resource_dir) {
         let node_name = if cfg!(windows) { "node.exe" } else { "node" };
@@ -196,10 +195,6 @@ fn spawn_bridge(port: u16, resource_dir: Option<&Path>) -> io::Result<Child> {
         cmd = Command::new(node);
         cmd.current_dir(&bundle_dir);
         cmd.arg(bundle_dir.join("server.mjs"));
-        let workspace = bundle_dir.join("workspace");
-        if workspace.is_dir() {
-            bundled_workspace = Some(workspace);
-        }
         log_line(&format!("使用内置桥接资源: {}", bundle_dir.display()));
     } else {
         let root = resolve_project_root().ok_or_else(|| {
@@ -213,15 +208,11 @@ fn spawn_bridge(port: u16, resource_dir: Option<&Path>) -> io::Result<Child> {
         cmd.current_dir(&root)
             .args(["--import", "tsx", SERVER_ENTRY]);
     }
+    // 不再注入默认工作区（如 sample-repo 快照）；工程目录由用户在启动界面选择。
     cmd.env("LOOM_UI_PORT", port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if env::var_os("LOOM_UI_REPO").is_none() {
-        if let Some(workspace) = bundled_workspace {
-            cmd.env("LOOM_UI_REPO", workspace);
-        }
-    }
     if let Some(file) = open_bridge_log() {
         if let Ok(stdout) = file.try_clone() {
             cmd.stdout(Stdio::from(stdout));

@@ -32,6 +32,8 @@ export interface ToolExecutionHost {
   }) => Promise<boolean | { approved: boolean; remember?: boolean }>;
   approvalRemember: Map<string, boolean>;
   artifactThresholdBytes: number;
+  /** 可选工具过滤器：返回 false 时拒绝执行（如 Chat 只读模式）。 */
+  toolFilter?: (name: string) => boolean;
   emit: <T extends EventType>(type: T, data: EventMap[T]) => void;
   setState: (state: SessionState) => void;
   pushHistory: (message: ModelMessage) => void;
@@ -130,6 +132,12 @@ export class ToolExecutionService {
       });
       const risk: PolicyDecision = policy.decision;
       host.emit('tool.call', { callId: call.callId, tool: call.tool, input: call.input, risk });
+
+      if (host.toolFilter && !host.toolFilter(call.tool)) {
+        const result = this.errorResult(`当前为只读模式（Chat），禁止调用工具: ${call.tool}`);
+        this.recordToolResult(call, result, results);
+        continue;
+      }
 
       if (!def) {
         const result = await execCall(call);

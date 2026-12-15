@@ -33,6 +33,7 @@ export function DirectoryPicker({ open, current, onClose, onSelect }: DirectoryP
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
+  const [pathInput, setPathInput] = useState('');
 
   const load = useCallback(async (target?: string) => {
     setLoading(true);
@@ -63,8 +64,13 @@ export function DirectoryPicker({ open, current, onClose, onSelect }: DirectoryP
     setListing(null);
     setError(null);
     setSwitching(false);
+    setPathInput('');
     void load();
   }, [open, load]);
+
+  useEffect(() => {
+    if (listing?.path) setPathInput(listing.path);
+  }, [listing?.path]);
 
   useEffect(() => {
     if (!open) return;
@@ -115,9 +121,31 @@ export function DirectoryPicker({ open, current, onClose, onSelect }: DirectoryP
             <Icon name="arrowUp" size={11} />
             上一级
           </button>
-          <div className="dir-picker-current" title={listing?.path ?? ''}>
-            {listing?.path ? listing.path : '选择根目录'}
-          </div>
+          <form
+            className="dir-picker-goto"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const target = pathInput.trim();
+              if (target.length > 0) void load(target);
+              else void load();
+            }}
+          >
+            <input
+              type="text"
+              value={pathInput}
+              spellCheck={false}
+              placeholder="输入目录路径后按 Enter 跳转（留空回到根目录）"
+              onChange={(event) => setPathInput(event.target.value)}
+            />
+            <button
+              type="submit"
+              className="ghost-sm"
+              disabled={loading}
+              title={pathInput.trim().length > 0 ? '跳转到该路径' : '回到根目录列表'}
+            >
+              {pathInput.trim().length > 0 ? '前往' : '根目录'}
+            </button>
+          </form>
         </div>
         <div className="dir-picker-list" role="listbox" aria-label="目录列表">
           {loading ? (
