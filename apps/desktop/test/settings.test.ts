@@ -175,6 +175,37 @@ test('saveSettings：mcpServers 校验、持久化与非法配置拒绝', async 
   });
 });
 
+test('saveSettings：智能体列表校验、默认智能体校验与持久化', async () => {
+  await withTempDir(async (root) => {
+    const file = path.join(root, 'settings.json');
+    const agents = [
+      { id: 'development', name: '开发', description: '默认', instruction: '' },
+      { id: 'mine', name: '我的智能体', description: '', instruction: '只做代码审查' },
+    ];
+    const saved = await saveSettings(file, validBody({ agents, defaultAgent: 'mine' }), {});
+    assert.equal(saved.public.agents.length, 2);
+    assert.equal(saved.public.defaultAgent, 'mine');
+    const loaded = await loadSettingsFile(file, () => undefined);
+    assert.equal(loaded.agents?.length, 2);
+    assert.equal(loaded.defaultAgent, 'mine');
+
+    await assert.rejects(() => saveSettings(file, validBody({ agents: [] }), {}), /数量/);
+    await assert.rejects(
+      () => saveSettings(file, validBody({ agents: [{ id: 'bad id', name: 'x' }] }), {}),
+      /id/,
+    );
+    await assert.rejects(
+      () => saveSettings(file, validBody({ agents, defaultAgent: 'missing' }), {}),
+      /defaultAgent/,
+    );
+
+    // 未提供 agents 时保留既有配置。
+    const kept = await saveSettings(file, validBody({ terminalShell: '' }), {});
+    assert.equal(kept.public.agents.length, 2);
+    assert.equal(kept.public.defaultAgent, 'mine');
+  });
+});
+
 test('loadSettingsFile：缺失或损坏文件容错，忽略非法字段', async () => {
   await withTempDir(async (root) => {
     const file = path.join(root, 'settings.json');

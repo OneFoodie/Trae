@@ -52,8 +52,6 @@ export interface RunTaskOptions {
   references?: readonly ContextReference[];
   /** Classifier 判定是否启用 S3 自动检索（未设置时使用实例默认值）。 */
   retrieval?: boolean;
-  /** 只读模式（Chat）：仅暴露/允许只读工具，写操作与命令调用会被拒绝。 */
-  readOnlyTools?: boolean;
 }
 
 export type RunOutcome = 'completed' | 'max_steps' | 'aborted' | 'error' | 'stalled';

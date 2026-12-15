@@ -8,6 +8,14 @@ import {
   normalizeModelNameForVendor,
   type VendorId,
 } from '../../shared/model-vendors.ts';
+import {
+  AGENT_DESCRIPTION_MAX_LENGTH,
+  AGENT_INSTRUCTION_MAX_LENGTH,
+  AGENT_NAME_MAX_LENGTH,
+  MAX_AGENTS,
+  cloneDefaultAgents,
+  type AgentProfile,
+} from '../../shared/agent-profiles.ts';
 
 export type ProviderKind = 'mock' | 'openai';
 export type KeyField = 'modelApiKey' | 'summaryApiKey' | 'embeddingApiKey';
@@ -44,6 +52,8 @@ export interface PersistedSettings {
   provider: ProviderKind;
   modelVendor: VendorId;
   mcpServers: McpServerEntry[];
+  agents: AgentProfile[];
+  defaultAgent: string;
   modelBaseUrl: string;
   modelName: string;
   modelApiKey: string;
@@ -68,6 +78,8 @@ export interface EffectiveSettings {
   provider: ProviderKind;
   modelVendor: VendorId;
   mcpServers: McpServerEntry[];
+  agents: AgentProfile[];
+  defaultAgent: string;
   modelBaseUrl: string;
   modelName: string;
   modelApiKey: string;
@@ -116,6 +128,46 @@ function normalizeStringRecord(raw: unknown): Record<string, string> | undefined
     (entry): entry is [string, string] => typeof entry[1] === 'string',
   );
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const AGENT_INSTRUCTION_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+
+/** 校验并规范化智能体数组（至少 1 个、最多 MAX_AGENTS 个、id 唯一）。 */
+export function parseAgentProfiles(raw: unknown): AgentProfile[] {
+  if (!Array.isArray(raw)) throw new SettingsValidationError('agents 必须是数组');
+  if (raw.length === 0 || raw.length > MAX_AGENTS) {
+    throw new SettingsValidationError(`agents 数量需为 1-${MAX_AGENTS} 个`);
+  }
+  const result: AgentProfile[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      throw new SettingsValidationError('agents 每一项必须是对象');
+    }
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    if (!AGENT_ID_PATTERN.test(id)) throw new SettingsValidationError('智能体 id 无效（仅允许字母、数字、下划线与连字符）');
+    if (seen.has(id)) throw new SettingsValidationError(`智能体 id 重复: ${id}`);
+    seen.add(id);
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (name.length === 0 || name.length > AGENT_NAME_MAX_LENGTH) {
+      throw new SettingsValidationError(`智能体名称长度需为 1-${AGENT_NAME_MAX_LENGTH} 个字符`);
+    }
+    const description = typeof obj.description === 'string' ? obj.description.trim() : '';
+    if (description.length > AGENT_DESCRIPTION_MAX_LENGTH) {
+      throw new SettingsValidationError(`智能体说明不能超过 ${AGENT_DESCRIPTION_MAX_LENGTH} 个字符`);
+    }
+    const instruction = typeof obj.instruction === 'string' ? obj.instruction.trim() : '';
+    if (instruction.length > AGENT_INSTRUCTION_MAX_LENGTH) {
+      throw new SettingsValidationError(`智能体附加指令不能超过 ${AGENT_INSTRUCTION_MAX_LENGTH} 个字符`);
+    }
+    if (AGENT_INSTRUCTION_FORBIDDEN.test(instruction)) {
+      throw new SettingsValidationError(`智能体 ${name} 的附加指令包含非法控制字符`);
+    }
+    result.push({ id, name, description, instruction });
+  }
+  return result;
 }
 
 export function parseMcpServers(raw: unknown): McpServerEntry[] {
@@ -221,6 +273,16 @@ export function parsePersistedSettings(parsed: unknown): PartialSettings {
       // 忽略损坏的 MCP 配置，不影响其他设置加载。
     }
   }
+  if (obj.agents !== undefined) {
+    try {
+      out.agents = parseAgentProfiles(obj.agents);
+    } catch {
+      // 忽略损坏的智能体配置，回退到默认预设。
+    }
+  }
+  if (typeof obj.defaultAgent === 'string' && AGENT_ID_PATTERN.test(obj.defaultAgent.trim())) {
+    out.defaultAgent = obj.defaultAgent.trim();
+  }
   for (const field of TEXT_FIELDS) {
     const value = obj[field];
     if (typeof value === 'string' && value.length <= maxLengthFor(field) && !hasControlChar(value)) {
@@ -320,11 +382,22 @@ export function resolveSettings(
         : { configured: false, source: null };
 
   const mcpServers = Array.isArray(persisted.mcpServers) ? persisted.mcpServers : DEFAULTS.mcpServers;
+  const agents =
+    Array.isArray(persisted.agents) && persisted.agents.length > 0
+      ? persisted.agents.map((agent) => ({ ...agent }))
+      : cloneDefaultAgents();
+  const defaultAgent =
+    typeof persisted.defaultAgent === 'string' &&
+    agents.some((agent) => agent.id === persisted.defaultAgent)
+      ? persisted.defaultAgent
+      : agents[0]!.id;
 
   return {
     provider,
     modelVendor,
     mcpServers,
+    agents,
+    defaultAgent,
     modelBaseUrl,
     modelName,
     modelApiKey,
@@ -362,7 +435,9 @@ function validateUrl(field: TextField, value: string): void {
   }
 }
 
-function validateTextInput(raw: Record<string, unknown>): Omit<PersistedSettings, KeyField | 'mcpServers'> {
+type SettingsTextValues = Omit<PersistedSettings, KeyField | 'mcpServers' | 'agents' | 'defaultAgent'>;
+
+function validateTextInput(raw: Record<string, unknown>): SettingsTextValues {
   const provider = raw.provider;
   if (provider !== 'mock' && provider !== 'openai') {
     throw new SettingsValidationError('provider 必须是 mock 或 openai');
@@ -398,15 +473,19 @@ function validateTextInput(raw: Record<string, unknown>): Omit<PersistedSettings
     raw.modelVendor !== undefined && raw.modelVendor !== null && raw.modelVendor !== ''
       ? (raw.modelVendor as VendorId)
       : inferVendor(result.modelBaseUrl ?? '');
-  return { provider, modelVendor, ...result } as Omit<PersistedSettings, KeyField | 'mcpServers'>;
+  return { provider, modelVendor, ...result } as SettingsTextValues;
 }
 
 export interface ValidatedSettingsUpdate {
-  textValues: Omit<PersistedSettings, KeyField | 'mcpServers'>;
+  textValues: SettingsTextValues;
   clearKeys: KeyField[];
   newKeys: Partial<Record<KeyField, string>>;
   /** 未提供时保留既有 mcpServers。 */
   mcpServers?: McpServerEntry[];
+  /** 未提供时保留既有智能体列表。 */
+  agents?: AgentProfile[];
+  /** 未提供时保留既有默认智能体。 */
+  defaultAgent?: string;
 }
 
 /** 纯函数：校验设置保存请求（文本字段、密钥、清除列表、MCP 配置）。 */
@@ -449,7 +528,28 @@ export function validateSettingsPayload(raw: unknown): ValidatedSettingsUpdate {
   }
 
   const mcpServers = body.mcpServers === undefined ? undefined : parseMcpServers(body.mcpServers);
-  return { textValues, clearKeys, newKeys, ...(mcpServers !== undefined ? { mcpServers } : {}) };
+
+  const agents = body.agents === undefined ? undefined : parseAgentProfiles(body.agents);
+  let defaultAgent: string | undefined;
+  if (body.defaultAgent !== undefined) {
+    const value = typeof body.defaultAgent === 'string' ? body.defaultAgent.trim() : '';
+    if (!AGENT_ID_PATTERN.test(value)) {
+      throw new SettingsValidationError('defaultAgent 必须是有效的智能体 id');
+    }
+    if (agents && !agents.some((agent) => agent.id === value)) {
+      throw new SettingsValidationError('defaultAgent 不在 agents 列表中');
+    }
+    defaultAgent = value;
+  }
+
+  return {
+    textValues,
+    clearKeys,
+    newKeys,
+    ...(mcpServers !== undefined ? { mcpServers } : {}),
+    ...(agents !== undefined ? { agents } : {}),
+    ...(defaultAgent !== undefined ? { defaultAgent } : {}),
+  };
 }
 
 /** 纯函数：把校验后的更新合并到既有持久化设置（密钥留空保持原值）。 */
@@ -458,7 +558,22 @@ export function mergeSettingsUpdate(
   update: ValidatedSettingsUpdate,
 ): PartialSettings {
   const mcpServers = update.mcpServers === undefined ? existing.mcpServers ?? [] : update.mcpServers;
-  const merged: PartialSettings = { ...existing, ...update.textValues, mcpServers };
+  const agents = update.agents === undefined ? existing.agents : update.agents;
+  const merged: PartialSettings = {
+    ...existing,
+    ...update.textValues,
+    mcpServers,
+    ...(agents !== undefined ? { agents } : {}),
+  };
+  if (agents && agents.length > 0) {
+    const requestedDefault = update.defaultAgent ?? existing.defaultAgent;
+    merged.defaultAgent =
+      requestedDefault && agents.some((agent) => agent.id === requestedDefault)
+        ? requestedDefault
+        : agents[0]!.id;
+  } else if (update.defaultAgent !== undefined) {
+    merged.defaultAgent = update.defaultAgent;
+  }
   for (const key of update.clearKeys) delete merged[key];
   for (const key of KEY_FIELDS) {
     const value = update.newKeys[key];

@@ -3344,3 +3344,29 @@ kbd {
 }
 .user-mode-chip.mode-chat { background: rgba(62, 207, 142, .12); border-color: rgba(62, 207, 142, .3); color: #7fe3b8; }
 .user-mode-chip.mode-builder { background: rgba(181, 140, 255, .14); border-color: rgba(181, 140, 255, .34); color: #d0b7ff; }
+
+/* ── Agent profiles in settings ─────────────────────────── */
+.agent-config-list { display: flex; flex-direction: column; gap: 10px; }
+.agent-config-item {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, .02);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.agent-config-item.active { border-color: rgba(93, 124, 255, .45); background: rgba(93, 124, 255, .06); }
+.agent-config-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.agent-config-name { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; color: var(--text); }
+.agent-default-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--accent-2);
+  background: rgba(93, 124, 255, .16);
+  border: 1px solid rgba(93, 124, 255, .3);
+}
+.agent-config-item .memory-textarea.agent-instruction { min-height: 48px; resize: vertical; }
+.agent-config-item .head-actions .ghost-sm { height: 24px; padding: 0 8px; }

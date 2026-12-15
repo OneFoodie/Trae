@@ -43,7 +43,7 @@ import {
   readSkill,
 } from './infrastructure/block-sources.ts';
 import { extractBlockMarkers, parseUserBlocks } from './domain/blocks.ts';
-import { applyModeDirective, isReadOnlyMode, normalizeAgentMode } from './domain/agent-mode.ts';
+import { DEFAULT_AGENTS } from '../shared/agent-profiles.ts';
 import { createEntry, deleteEntry, renameEntry, revealEntry } from './infrastructure/workspace-ops.ts';
 import { readAuditRecords } from './infrastructure/audit-reader.ts';
 import { readGitDiff, readGitStatus } from './infrastructure/git.ts';
@@ -661,12 +661,21 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     };
   };
 
-  const startTask = async (prompt: string, modeRaw?: unknown): Promise<RunTaskResult> => {
+  const startTask = async (prompt: string, agentIdRaw?: unknown): Promise<RunTaskResult> => {
     const currentScope = requireScope();
     const activeRuntime = requireRuntime();
     if (!activeMeta) throw new Error('尚未选择工程目录');
     const workspaceRoot = currentScope.root;
-    const mode = normalizeAgentMode(modeRaw);
+    const currentSettings = await settingsService.getPublicSettings().catch(() => null);
+    const agents =
+      currentSettings && Array.isArray(currentSettings.agents) && currentSettings.agents.length > 0
+        ? currentSettings.agents
+        : DEFAULT_AGENTS;
+    const requestedAgentId = typeof agentIdRaw === 'string' ? agentIdRaw.trim() : '';
+    const agent =
+      agents.find((item) => item.id === requestedAgentId) ??
+      agents.find((item) => item.id === (currentSettings?.defaultAgent ?? '')) ??
+      agents[0];
     busy = true;
     activeController = new AbortController();
     try {
@@ -676,7 +685,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       activeRuntime.bus.append(sessionId, 'user.message', {
         text: prompt,
         displayText: markers.text,
-        mode,
+        ...(agent ? { agentId: agent.id, agentName: agent.name } : {}),
         ...(blocks.length > 0 ? { blocks } : {}),
       });
       for (const name of markers.skills) {
@@ -711,7 +720,9 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
         workspaceRoot,
         settings: effectiveSettings,
       });
-      const effectivePrompt = applyModeDirective(composedPrompt, mode);
+      // 仅当所选智能体配置了附加指令时才前置附加；默认开发模式为空，不做任何额外处理。
+      const instruction = agent?.instruction.trim() ?? '';
+      const effectivePrompt = instruction.length > 0 ? `${instruction}\n\n${composedPrompt}` : composedPrompt;
       const classification = classifyTaskIntent(effectivePrompt);
       activeRuntime.bus.append(sessionId, 'task.classified', classification);
       const references = await resolvePromptReferences(markers.text, {
@@ -727,7 +738,6 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
         signal: activeController.signal,
         retrieval: classification.needsRetrieval,
         ...(references.length > 0 ? { references } : {}),
-        ...(isReadOnlyMode(mode) ? { readOnlyTools: true } : {}),
       });
       await flushMetaSaves();
       return result;
@@ -814,7 +824,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     broadcastEvent,
     activateSession,
     auditLogPathFor,
-    startTask: (prompt, mode) => startTask(prompt, mode),
+    startTask: (prompt, agentId) => startTask(prompt, agentId),
     resumeTask,
     stopTask,
     getGovernanceReport: async () => {

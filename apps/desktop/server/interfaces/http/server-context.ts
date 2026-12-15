@@ -102,7 +102,7 @@ export interface UiHttpContext {
   broadcastEvent(event: unknown): void;
   activateSession(meta: SessionMeta): Promise<void>;
   auditLogPathFor(sessionId: string): string;
-  startTask(prompt: string, mode?: string): Promise<RunTaskResult>;
+  startTask(prompt: string, agentId?: string): Promise<RunTaskResult>;
   resumeTask(): Promise<RunTaskResult>;
   stopTask(): void;
   getGovernanceReport(): Promise<GovernanceReport>;

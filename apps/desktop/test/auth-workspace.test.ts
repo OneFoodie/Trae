@@ -142,13 +142,29 @@ test('本地账号：首次注册、30 天会话、强制鉴权、登录/登出�
   });
 });
 
-test('任务模式：Chat 限制为只读工具，Builder 注入实现指令，用户消息记录模式', async () => {
+test('智能体：所有智能体具备完整工具；默认开发模式不追加指令；自定义智能体按配置附加指令', async () => {
   await withTempDir(async (outer) => {
     const root = path.join(outer, 'repo');
     await fs.mkdir(root, { recursive: true });
     await fs.writeFile(path.join(root, 'a.ts'), 'export const a = 1;\n', 'utf8');
     const settingsPath = path.join(outer, 'settings.json');
-    await fs.writeFile(settingsPath, JSON.stringify({ provider: 'mock' }), 'utf8');
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({
+        provider: 'mock',
+        defaultAgent: 'development',
+        agents: [
+          { id: 'development', name: '开发', description: '默认开发模式', instruction: '' },
+          {
+            id: 'custom-review',
+            name: '自定义审查',
+            description: '自定义说明',
+            instruction: 'CUSTOM-AGENT-INSTRUCTION',
+          },
+        ],
+      }),
+      'utf8',
+    );
     const captured: ModelRequest[] = [];
     const handle = await startUiServer({
       workspaceRoot: root,
@@ -162,35 +178,40 @@ test('任务模式：Chat 限制为只读工具，Builder 注入实现指令，�
       sessionsDir: path.join(outer, 'sessions'),
     });
     try {
-      const postTask = async (prompt: string, mode?: string) => {
+      const postTask = async (prompt: string, agentId?: string) => {
         const res = await fetch(`${handle.url}/api/task`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ prompt, ...(mode ? { mode } : {}) }),
+          body: JSON.stringify({ prompt, ...(agentId ? { agentId } : {}) }),
         });
         assert.equal(res.status, 200);
       };
 
-      await postTask('只读解释一下工程结构', 'Chat');
+      await postTask('直接实现功能', 'development');
       assert.equal(captured.length, 1);
-      const chatTools = (captured[0]!.tools ?? []).map((tool) => tool.name);
-      assert.ok(chatTools.includes('read_file') || chatTools.includes('grep'), '只读模式应保留读工具');
-      assert.ok(!chatTools.includes('edit_file'), '只读模式不应暴露 edit_file');
-      assert.ok(!chatTools.includes('run_command'), '只读模式不应暴露 run_command');
+      const devTools = (captured[0]!.tools ?? []).map((tool) => tool.name);
+      assert.ok(devTools.includes('edit_file'), '开发模式应拥有写工具');
+      assert.ok(devTools.includes('run_command'), '开发模式应拥有命令工具');
+      const devMessages = JSON.stringify(captured[0]!.messages);
+      assert.doesNotMatch(devMessages, /CUSTOM-AGENT-INSTRUCTION/);
+      assert.doesNotMatch(devMessages, /运行模式/);
 
-      await postTask('直接帮我实现功能', 'Builder');
+      await postTask('按自定义智能体执行', 'custom-review');
       assert.equal(captured.length, 2);
-      const builderTools = (captured[1]!.tools ?? []).map((tool) => tool.name);
-      assert.ok(builderTools.includes('edit_file'), 'Builder 模式应保留写工具');
-      const builderMessages = JSON.stringify(captured[1]!.messages);
-      assert.match(builderMessages, /运行模式：Builder/);
+      const customTools = (captured[1]!.tools ?? []).map((tool) => tool.name);
+      assert.ok(customTools.includes('edit_file'), '自定义智能体同样拥有完整工具');
+      assert.ok(customTools.includes('run_command'), '自定义智能体同样拥有完整工具');
+      const customMessages = JSON.stringify(captured[1]!.messages);
+      assert.match(customMessages, /CUSTOM-AGENT-INSTRUCTION/);
 
       const stateRes = await fetch(`${handle.url}/api/state`);
       const state = (await stateRes.json()) as { events: Array<{ type: string; data: Record<string, any> }> };
       const userMessages = state.events.filter((event) => event.type === 'user.message');
       assert.equal(userMessages.length, 2);
-      assert.equal(userMessages[0]!.data.mode, 'Chat');
-      assert.equal(userMessages[1]!.data.mode, 'Builder');
+      assert.equal(userMessages[0]!.data.agentId, 'development');
+      assert.equal(userMessages[0]!.data.agentName, '开发');
+      assert.equal(userMessages[1]!.data.agentId, 'custom-review');
+      assert.equal(userMessages[1]!.data.agentName, '自定义审查');
     } finally {
       await handle.close();
     }

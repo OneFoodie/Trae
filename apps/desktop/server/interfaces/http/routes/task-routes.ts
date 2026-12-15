@@ -27,8 +27,8 @@ export async function handleTaskRoutes(
       sendJson(res, 400, { error: 'prompt 不能为空' });
       return true;
     }
-    const mode = typeof body.mode === 'string' ? body.mode : undefined;
-    const result = await ctx.startTask(prompt, mode);
+    const agentId = typeof body.agentId === 'string' ? body.agentId : undefined;
+    const result = await ctx.startTask(prompt, agentId);
     sendJson(res, 200, result);
     return true;
   }

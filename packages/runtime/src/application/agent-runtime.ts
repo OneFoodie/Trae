@@ -123,7 +123,6 @@ export class AgentRuntimeCore {
   private readonly auditUser: string;
   private readonly quota: QuotaLimits | undefined;
   private readonly toolExecutor: ToolExecutionService;
-  private readOnlyTools = false;
   private sessionToolCalls = 0;
   private sessionUsage: Usage = { inputTokens: 0, outputTokens: 0 };
   private readonly history: ModelMessage[] = [];
@@ -174,7 +173,6 @@ export class AgentRuntimeCore {
       approval: this.approval,
       approvalRemember: this.approvalRemember,
       artifactThresholdBytes: this.artifactThresholdBytes,
-      toolFilter: (name) => this.isToolAllowed(name),
       emit: (type, data) => this.emit(type, data),
       setState: (state) => this.setState(state),
       pushHistory: (message) => this.history.push(message),
@@ -265,7 +263,6 @@ export class AgentRuntimeCore {
         : undefined;
     const maxSteps = opts.maxSteps ?? this.maxSteps;
     const maxReplans = opts.maxReplans ?? this.maxReplans;
-    this.readOnlyTools = opts.readOnlyTools === true;
     let replanAttempts = 0;
     let todoReminders = 0;
     const stallDetector = new TurnStallDetector();
@@ -460,10 +457,7 @@ export class AgentRuntimeCore {
         try {
           for await (const event of this.provider.infer({
             messages: assembled.messages,
-            tools: this.registry.specs(
-              this.activatedTools,
-              this.readOnlyTools ? (def) => this.isToolAllowed(def.name) : undefined,
-            ),
+            tools: this.registry.specs(this.activatedTools),
             signal: controller.signal,
           })) {
             if (controller.signal.aborted) break;
@@ -646,7 +640,6 @@ export class AgentRuntimeCore {
       finalText = finalText || message;
       this.emit('error', { code: 'RUNTIME_ERROR', message, retryable: false });
     } finally {
-      this.readOnlyTools = false;
       opts.signal?.removeEventListener('abort', onAbort);
       this.sessionUsage = addUsage(this.sessionUsage, usage);
       if (outcome === 'completed') {
@@ -692,15 +685,6 @@ export class AgentRuntimeCore {
     }
 
     return { outcome, text: finalText, usage };
-  }
-
-  /** 只读模式（Chat）下只允许只读工具与会话内计划，写文件/命令/网络/MCP 一律拒绝。 */
-  private isToolAllowed(name: string): boolean {
-    if (!this.readOnlyTools) return true;
-    const def = this.registry.get(name);
-    if (!def) return false;
-    if (def.sideEffect === 'read') return true;
-    return def.name === 'task_todo' || def.name === 'ask_user' || def.name === 'tool_search';
   }
 
   private async requestUserAnswer(

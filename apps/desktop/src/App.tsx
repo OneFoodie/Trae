@@ -33,6 +33,7 @@ import { createTranslator } from './i18n.ts';
 import { DirectoryPicker } from './DirectoryPicker';
 import { GovernancePanel } from './GovernancePanel';
 import { Icon, type IconName } from './icons';
+import { DEFAULT_AGENTS, DEFAULT_AGENT_ID, type AgentProfile } from '../shared/agent-profiles';
 import { MarkdownContent } from './MarkdownContent';
 import { SettingsPanel } from './SettingsPanel';
 import { loadUiPrefs, saveUiPrefs, type UiPrefs } from './ui-prefs';
@@ -95,7 +96,6 @@ interface UiCard {
 
 type SidebarTab = 'explorer' | 'search' | 'git' | 'sessions';
 type BottomTab = 'terminal' | 'output' | 'problems';
-type AgentMode = 'Agent' | 'Chat' | 'Builder';
 
 const KEYWORDS = new Set([
   'export', 'import', 'from', 'function', 'return', 'if', 'else', 'const', 'let', 'var', 'class',
@@ -457,7 +457,9 @@ function deriveCards(events: LoomEvent[]): UiCard[] {
           kind: 'user',
           text,
           ...(blocks.length > 0 ? { blocks } : {}),
-          ...(typeof d.mode === 'string' && d.mode.length > 0 ? { mode: d.mode } : {}),
+          ...(typeof d.agentName === 'string' && d.agentName.length > 0 && d.agentId !== DEFAULT_AGENT_ID
+            ? { mode: d.agentName }
+            : {}),
         });
         break;
       }
@@ -1102,7 +1104,8 @@ export default function App() {
   const [agentOpen, setAgentOpen] = useState(true);
   const [bottomOpen, setBottomOpen] = useState(false);
   const [bottomTab, setBottomTab] = useState<BottomTab>('terminal');
-  const [agentMode, setAgentMode] = useState<AgentMode>('Agent');
+  const [agents, setAgents] = useState<AgentProfile[]>(() => DEFAULT_AGENTS.map((agent) => ({ ...agent })));
+  const [selectedAgentId, setSelectedAgentId] = useState<string>(DEFAULT_AGENT_ID);
 
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [treeLoading, setTreeLoading] = useState(false);
@@ -1141,6 +1144,7 @@ export default function App() {
   const filesRef = useRef<Record<string, string>>({});
   const draftsRef = useRef<Record<string, string>>({});
   const editHistoryRef = useRef<Record<string, { stack: string[]; index: number; lastPushAt: number }>>({});
+  const agentSelectionTouchedRef = useRef(false);
   const activeFileRef = useRef<string | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
@@ -1319,6 +1323,45 @@ export default function App() {
     setPrompt('');
     composerRef.current?.clear();
   }, []);
+
+  const loadAgentSettings = useCallback(async () => {
+    try {
+      const res = await fetch(api('/api/settings'));
+      if (!res.ok) return;
+      const data = (await res.json()) as { agents?: unknown; defaultAgent?: unknown };
+      const rawAgents = Array.isArray(data.agents) ? data.agents : [];
+      const list: AgentProfile[] = [];
+      for (const item of rawAgents) {
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+        const row = item as Record<string, unknown>;
+        if (typeof row.id !== 'string' || typeof row.name !== 'string') continue;
+        list.push({
+          id: row.id,
+          name: row.name,
+          description: typeof row.description === 'string' ? row.description : '',
+          instruction: typeof row.instruction === 'string' ? row.instruction : '',
+        });
+      }
+      const nextAgents = list.length > 0 ? list : DEFAULT_AGENTS.map((agent) => ({ ...agent }));
+      setAgents(nextAgents);
+      const preferred =
+        typeof data.defaultAgent === 'string' && nextAgents.some((agent) => agent.id === data.defaultAgent)
+          ? data.defaultAgent
+          : nextAgents[0]!.id;
+      setSelectedAgentId((prev) => {
+        if (agentSelectionTouchedRef.current && nextAgents.some((agent) => agent.id === prev)) return prev;
+        agentSelectionTouchedRef.current = false;
+        return preferred;
+      });
+    } catch {
+      // 读取智能体配置失败时保留当前列表
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !info?.workspaceRoot) return;
+    void loadAgentSettings();
+  }, [ready, info?.workspaceRoot, loadAgentSettings]);
 
   // 工作区变化时刷新可插入的 Skill / MCP 块数据源。
   useEffect(() => {
@@ -1808,6 +1851,8 @@ export default function App() {
   const translatedState = tr(stateKey);
   const displayStateText = translatedState === stateKey ? stateLabel(displayState) : translatedState;
   const canSend = prompt.trim().length > 0 && !reviewLocked;
+  const selectedAgent =
+    agents.find((agent) => agent.id === selectedAgentId) ?? agents[0] ?? DEFAULT_AGENTS[0]!;
   const inlineEdit = useMemo(() => {
     let found: { callId: string; file: string; hunks: DiffHunk[] } | null = null;
     for (const ev of events) {
@@ -1919,7 +1964,7 @@ export default function App() {
       const res = await fetch(api('/api/task'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt: text, mode: agentMode }),
+        body: JSON.stringify({ prompt: text, agentId: selectedAgentId }),
       });
       if (!res.ok) {
         const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -1933,7 +1978,7 @@ export default function App() {
       void refreshTree();
       void refreshSessions();
     }
-  }, [prompt, busy, reviewLocked, tr, agentMode, refreshState, refreshTree, refreshSessions]);
+  }, [prompt, busy, reviewLocked, tr, selectedAgentId, refreshState, refreshTree, refreshSessions]);
 
   const post = useCallback(async (url: string, body?: unknown): Promise<unknown> => {
     try {
@@ -4632,18 +4677,6 @@ export default function App() {
                 </span>
                 <span>Loom Agent</span>
               </div>
-              <div className="agent-tabs">
-                {(['Agent', 'Chat', 'Builder'] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    className={agentMode === mode ? 'active' : ''}
-                    onClick={() => setAgentMode(mode)}
-                  >
-                    {mode}
-                  </button>
-                ))}
-              </div>
               <button
                 type="button"
                 className="icon-btn tiny"
@@ -4657,6 +4690,10 @@ export default function App() {
               <span className="context-pill" title={info?.workspaceRoot}>
                 <Icon name="folder" size={11} />
                 {workspaceName}
+              </span>
+              <span className="context-pill" title={selectedAgent.description || selectedAgent.name}>
+                <Icon name="sparkle" size={11} />
+                {selectedAgent.name}
               </span>
               <span className="context-pill">
                 <Icon name="code" size={11} />
@@ -4769,7 +4806,7 @@ export default function App() {
                 <ComposerEditor
                   ref={composerRef}
                   disabled={busy}
-                  placeholder={tr('composer.placeholder', { mode: agentMode })}
+                  placeholder={tr('composer.placeholder', { mode: selectedAgent.name })}
                   filePaths={filePaths}
                   skills={skills}
                   mcpServers={mcpServers}
@@ -4786,18 +4823,29 @@ export default function App() {
                       type="button"
                       className="mode-chip"
                       disabled={busy}
-                      title={
-                        agentMode === 'Chat'
-                          ? 'Chat：只读解释与分析，不修改文件或执行命令'
-                          : agentMode === 'Builder'
-                            ? 'Builder：直接落地实现并运行校验'
-                            : 'Agent：默认完整读写与执行能力'
-                      }
-                      onClick={() =>
-                        setAgentMode((prev) => (prev === 'Agent' ? 'Chat' : prev === 'Chat' ? 'Builder' : 'Agent'))
-                      }
+                      title={selectedAgent.description || '选择智能体'}
+                      onClick={(event) => {
+                        const items: ContextMenuItem[] = agents.map((agent) => ({
+                          id: `agent-${agent.id}`,
+                          label: agent.id === selectedAgent.id ? `${agent.name} ✓` : agent.name,
+                          onSelect: () => {
+                            agentSelectionTouchedRef.current = true;
+                            setSelectedAgentId(agent.id);
+                          },
+                        }));
+                        items.push(
+                          { sep: true },
+                          {
+                            id: 'manage-agents',
+                            label: '管理智能体…',
+                            icon: 'settings',
+                            onSelect: () => setSettingsOpen(true),
+                          },
+                        );
+                        openContextMenu(event, items);
+                      }}
                     >
-                      {agentMode}
+                      {selectedAgent.name}
                       <Icon name="chevronDown" size={10} />
                     </button>
                   </div>
@@ -4911,7 +4959,11 @@ export default function App() {
             setUiPrefs(next);
             saveUiPrefs(next);
           }}
-          onClose={() => setSettingsOpen(false)}
+          onSaved={() => void loadAgentSettings()}
+          onClose={() => {
+            setSettingsOpen(false);
+            void loadAgentSettings();
+          }}
         />
       )}
       {governanceOpen && <GovernancePanel onClose={() => setGovernanceOpen(false)} />}

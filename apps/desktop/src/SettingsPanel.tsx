@@ -19,6 +19,7 @@ import {
   MODEL_VENDORS,
   type VendorId,
 } from '../shared/model-vendors';
+import { DEFAULT_AGENTS, type AgentProfile } from '../shared/agent-profiles';
 
 type ProviderKind = 'mock' | 'openai';
 type KeyField = 'modelApiKey' | 'summaryApiKey' | 'embeddingApiKey';
@@ -41,10 +42,12 @@ interface PublicSettings {
   embeddingModel: string;
   terminalShell: string;
   mcpServers: unknown[];
+  agents: AgentProfile[];
+  defaultAgent: string;
   keyStatuses: Record<KeyField, KeyStatus>;
 }
 
-type FormState = Omit<PublicSettings, 'keyStatuses' | 'mcpServers'>;
+type FormState = Omit<PublicSettings, 'keyStatuses' | 'mcpServers' | 'agents' | 'defaultAgent'>;
 
 const KEY_FIELDS: KeyField[] = ['modelApiKey', 'summaryApiKey', 'embeddingApiKey'];
 
@@ -62,12 +65,32 @@ function defaultSettings(): PublicSettings {
     embeddingModel: 'text-embedding-3-small',
     terminalShell: '',
     mcpServers: [],
+    agents: DEFAULT_AGENTS.map((agent) => ({ ...agent })),
+    defaultAgent: DEFAULT_AGENTS[0]!.id,
     keyStatuses: {
       modelApiKey: { configured: false, source: null },
       summaryApiKey: { configured: false, source: null },
       embeddingApiKey: { configured: false, source: null },
     },
   };
+}
+
+function normalizeAgentProfiles(raw: unknown): AgentProfile[] {
+  const list: AgentProfile[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+      const row = item as Record<string, unknown>;
+      if (typeof row.id !== 'string' || typeof row.name !== 'string') continue;
+      list.push({
+        id: row.id,
+        name: row.name,
+        description: typeof row.description === 'string' ? row.description : '',
+        instruction: typeof row.instruction === 'string' ? row.instruction : '',
+      });
+    }
+  }
+  return list.length > 0 ? list : DEFAULT_AGENTS.map((agent) => ({ ...agent }));
 }
 
 function normalizeKeyStatuses(raw: unknown): Record<KeyField, KeyStatus> {
@@ -98,6 +121,11 @@ function normalizeSettings(raw: unknown): PublicSettings {
   const text = (key: keyof FormState, fallback: string): string =>
     typeof record[key] === 'string' ? (record[key] as string) : fallback;
   const modelBaseUrl = text('modelBaseUrl', base.modelBaseUrl);
+  const agents = normalizeAgentProfiles(record.agents);
+  const defaultAgent =
+    typeof record.defaultAgent === 'string' && agents.some((agent) => agent.id === record.defaultAgent)
+      ? record.defaultAgent
+      : agents[0]!.id;
   return {
     provider: record.provider === 'mock' ? 'mock' : record.provider === 'openai' ? 'openai' : base.provider,
     modelVendor: isVendorId(record.modelVendor) ? record.modelVendor : inferVendor(modelBaseUrl),
@@ -110,6 +138,8 @@ function normalizeSettings(raw: unknown): PublicSettings {
     embeddingModel: text('embeddingModel', base.embeddingModel),
     terminalShell: text('terminalShell', base.terminalShell),
     mcpServers: Array.isArray(record.mcpServers) ? record.mcpServers : [],
+    agents,
+    defaultAgent,
     keyStatuses: normalizeKeyStatuses(record.keyStatuses),
   };
 }
@@ -193,9 +223,10 @@ interface SettingsPanelProps {
   uiPrefs: UiPrefs;
   onApplyUiPrefs: (next: UiPrefs) => void;
   onClose: () => void;
+  onSaved?: () => void;
 }
 
-export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPanelProps) {
+export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: SettingsPanelProps) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -210,6 +241,10 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
   });
   const [clearKeys, setClearKeys] = useState<Set<KeyField>>(new Set());
   const [mcpServersText, setMcpServersText] = useState('[]');
+  const [agentProfiles, setAgentProfiles] = useState<AgentProfile[]>(() =>
+    DEFAULT_AGENTS.map((agent) => ({ ...agent })),
+  );
+  const [defaultAgent, setDefaultAgent] = useState<string>(DEFAULT_AGENTS[0]!.id);
   const [memory, setMemory] = useState('');
   const [memoryNotice, setMemoryNotice] = useState<string | null>(null);
   const [memorySaving, setMemorySaving] = useState(false);
@@ -222,19 +257,26 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
     fontSize: number;
     locale: Locale;
     mcpServersText: string;
+    agentsText: string;
+    defaultAgent: string;
   } | null>(null);
 
   const applyLoaded = useCallback((loaded: PublicSettings) => {
     setSettings(loaded);
     const nextForm = formFromSettings(loaded);
     const nextMcpText = JSON.stringify(loaded.mcpServers ?? [], null, 2);
+    const nextAgents = loaded.agents.map((agent) => ({ ...agent }));
     setForm(nextForm);
     setMcpServersText(nextMcpText);
+    setAgentProfiles(nextAgents);
+    setDefaultAgent(loaded.defaultAgent);
     initialRef.current = {
       form: nextForm,
       fontSize: clampTerminalFontSize(fontSizeRef.current),
       locale: normalizeLocale(uiPrefs.locale),
       mcpServersText: nextMcpText,
+      agentsText: JSON.stringify(nextAgents),
+      defaultAgent: loaded.defaultAgent,
     };
   }, [uiPrefs.locale]);
 
@@ -326,10 +368,12 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
     if (fontSize !== initial.fontSize) return true;
     if (locale !== initial.locale) return true;
     if (mcpServersText !== initial.mcpServersText) return true;
+    if (JSON.stringify(agentProfiles) !== initial.agentsText) return true;
+    if (defaultAgent !== initial.defaultAgent) return true;
     if (clearKeys.size > 0) return true;
     if (KEY_FIELDS.some((field) => keys[field].trim().length > 0)) return true;
     return (Object.keys(form) as Array<keyof FormState>).some((key) => form[key] !== initial.form[key]);
-  }, [form, fontSize, locale, mcpServersText, clearKeys, keys]);
+  }, [form, fontSize, locale, mcpServersText, agentProfiles, defaultAgent, clearKeys, keys]);
 
   const handleClose = useCallback(async () => {
     if (saving) return;
@@ -380,6 +424,31 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
     setSavedNotice(null);
   }, []);
 
+  const updateAgent = useCallback((id: string, patch: Partial<AgentProfile>) => {
+    setAgentProfiles((prev) => prev.map((agent) => (agent.id === id ? { ...agent, ...patch } : agent)));
+    setSavedNotice(null);
+  }, []);
+
+  const addAgent = useCallback(() => {
+    setAgentProfiles((prev) => {
+      if (prev.length >= 20) return prev;
+      const id = `custom-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      return [...prev, { id, name: '自定义智能体', description: '', instruction: '' }];
+    });
+    setSavedNotice(null);
+  }, []);
+
+  const removeAgent = useCallback(
+    (id: string) => {
+      if (agentProfiles.length <= 1) return;
+      const remaining = agentProfiles.filter((agent) => agent.id !== id);
+      setAgentProfiles(remaining);
+      setDefaultAgent((current) => (current === id ? remaining[0]!.id : current));
+      setSavedNotice(null);
+    },
+    [agentProfiles],
+  );
+
   const updateKey = useCallback((field: KeyField, value: string) => {
     setKeys((prev) => ({ ...prev, [field]: value }));
     if (value.trim().length > 0) {
@@ -420,10 +489,23 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
         return;
       }
       const normalizedFontSize = clampTerminalFontSize(fontSize);
+      const agentsPayload = agentProfiles.map((agent) => ({
+        ...agent,
+        name: agent.name.trim(),
+        description: agent.description.trim(),
+        instruction: agent.instruction.trim(),
+      }));
       const res = await fetch(api('/api/settings'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ ...form, mcpServers, ...keys, clearKeys: [...clearKeys] }),
+        body: JSON.stringify({
+          ...form,
+          mcpServers,
+          agents: agentsPayload,
+          defaultAgent,
+          ...keys,
+          clearKeys: [...clearKeys],
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -436,10 +518,13 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
       }
       const saved = normalizeSettings(data.settings);
       const nextMcpText = JSON.stringify(saved.mcpServers ?? [], null, 2);
+      const nextAgents = saved.agents.map((agent) => ({ ...agent }));
       setSettings(saved);
       const nextForm = formFromSettings(saved);
       setForm(nextForm);
       setMcpServersText(nextMcpText);
+      setAgentProfiles(nextAgents);
+      setDefaultAgent(saved.defaultAgent);
       setKeys({ modelApiKey: '', summaryApiKey: '', embeddingApiKey: '' });
       setClearKeys(new Set());
       const normalizedLocale = normalizeLocale(locale);
@@ -456,14 +541,29 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
         fontSize: normalizedFontSize,
         locale: normalizedLocale,
         mcpServersText: nextMcpText,
+        agentsText: JSON.stringify(nextAgents),
+        defaultAgent: saved.defaultAgent,
       };
-      setSavedNotice('设置已保存：模型、检索与终端配置将在重启 Loom 后生效；界面偏好已立即应用。');
+      setSavedNotice('设置已保存：模型、检索与终端配置将在重启 Loom 后生效；智能体配置与界面偏好已立即应用。');
+      onSaved?.();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
-  }, [saving, form, fontSize, locale, mcpServersText, keys, clearKeys, onApplyUiPrefs]);
+  }, [
+    saving,
+    form,
+    fontSize,
+    locale,
+    mcpServersText,
+    agentProfiles,
+    defaultAgent,
+    keys,
+    clearKeys,
+    onApplyUiPrefs,
+    onSaved,
+  ]);
 
   const statuses = settings?.keyStatuses;
   const activeVendor = form ? findVendor(form.modelVendor) : findVendor(DEFAULT_VENDOR);
@@ -503,6 +603,109 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose }: SettingsPane
               <div className="settings-note">
                 模型、检索与终端配置保存在本机设置文件中，重启 Loom 后生效；API Key 仅写入本地文件，不会回显到界面。
               </div>
+
+              <section className="settings-section">
+                <div className="settings-section-title">智能体</div>
+                <div className="settings-note">
+                  智能体用于在任务前附加可选的指令偏好，所有智能体均拥有完整的读写与命令执行能力；默认的「开发」模式不追加任何额外指令。修改保存后立即生效。
+                </div>
+                <label className="settings-field">
+                  <span>默认智能体</span>
+                  <select
+                    value={defaultAgent}
+                    onChange={(event) => {
+                      setDefaultAgent(event.target.value);
+                      setSavedNotice(null);
+                    }}
+                  >
+                    {agentProfiles.map((agent) => (
+                      <option key={agent.id} value={agent.id}>
+                        {agent.name || agent.id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="agent-config-list">
+                  {agentProfiles.map((agent) => (
+                    <div
+                      key={agent.id}
+                      className={`agent-config-item ${defaultAgent === agent.id ? 'active' : ''}`}
+                    >
+                      <div className="agent-config-head">
+                        <span className="agent-config-name">
+                          {agent.name || '未命名智能体'}
+                          {defaultAgent === agent.id && <span className="agent-default-tag">默认</span>}
+                        </span>
+                        <div className="head-actions">
+                          {defaultAgent !== agent.id && (
+                            <button
+                              type="button"
+                              className="ghost-sm"
+                              onClick={() => {
+                                setDefaultAgent(agent.id);
+                                setSavedNotice(null);
+                              }}
+                            >
+                              设为默认
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="ghost-sm danger-text"
+                            disabled={agentProfiles.length <= 1}
+                            onClick={() => removeAgent(agent.id)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                      <div className="settings-grid">
+                        <label className="settings-field">
+                          <span>名称</span>
+                          <input
+                            value={agent.name}
+                            maxLength={40}
+                            onChange={(event) => updateAgent(agent.id, { name: event.target.value })}
+                            spellCheck={false}
+                          />
+                        </label>
+                        <label className="settings-field">
+                          <span>说明</span>
+                          <input
+                            value={agent.description}
+                            maxLength={200}
+                            placeholder="显示在智能体选择菜单中"
+                            onChange={(event) => updateAgent(agent.id, { description: event.target.value })}
+                            spellCheck={false}
+                          />
+                        </label>
+                      </div>
+                      <label className="settings-field">
+                        <span>附加指令（可选，仅填写时才附加到任务提示词）</span>
+                        <textarea
+                          className="memory-textarea agent-instruction"
+                          rows={2}
+                          value={agent.instruction}
+                          placeholder="留空表示不做任何额外处理"
+                          onChange={(event) => updateAgent(agent.id, { instruction: event.target.value })}
+                          spellCheck={false}
+                        />
+                      </label>
+                    </div>
+                  ))}
+                </div>
+                <div className="memory-actions">
+                  <button
+                    type="button"
+                    className="ghost-sm"
+                    onClick={addAgent}
+                    disabled={agentProfiles.length >= 20}
+                  >
+                    ＋ 新增智能体
+                  </button>
+                  <span className="settings-note">可自定义名称、说明与附加指令</span>
+                </div>
+              </section>
 
               <section className="settings-section">
                 <div className="settings-section-title">模型服务</div>
