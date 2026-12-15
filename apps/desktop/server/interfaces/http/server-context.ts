@@ -14,6 +14,8 @@ import type { SessionMeta, SessionTitleSource } from '../../domain/sessions.ts';
 import type { SettingsService } from '../../application/settings-service.ts';
 import type { MemoryService } from '../../application/memory-service.ts';
 import type { SessionRepository, TerminalPort } from '../../application/ports.ts';
+import type { FsListing } from '../../domain/fs-browser.ts';
+import type { McpServerInfo, SkillInfo } from '../../domain/blocks.ts';
 
 export interface SessionSummaryDto {
   id: string;
@@ -48,14 +50,15 @@ export interface UiStateSnapshot {
  * 不直接持有基础设施细节（文件/进程/SDK）。
  */
 export interface UiHttpContext {
-  workspaceRoot: string;
+  /** 当前工作区根目录（切换工作区后会变化，实现为 getter）。 */
+  readonly workspaceRoot: string;
   staticDir: string;
   sessionsDir: string;
   auditDir: string;
   settingsService: SettingsService;
-  memoryService: MemoryService;
+  readonly memoryService: MemoryService;
   sessions: SessionRepository;
-  terminals: TerminalPort;
+  readonly terminals: TerminalPort;
   checkpoints: { remove(sessionId: string): void };
   sseClients: Set<ServerResponse>;
   terminalClients: Set<ServerResponse>;
@@ -68,6 +71,13 @@ export interface UiHttpContext {
   getRuntime(): AgentRuntime;
   getSessionId(): string;
   getActiveMeta(): SessionMeta;
+  /** 目录浏览：仅允许配置根目录内部。 */
+  listDirectories(requested?: string): Promise<FsListing>;
+  /** 切换工作区并重建作用域，返回新状态快照。 */
+  switchWorkspace(target: string): Promise<UiStateSnapshot>;
+  listSkills(): Promise<SkillInfo[]>;
+  readSkill(name: string): Promise<{ info: SkillInfo; content: string }>;
+  listMcpServers(): McpServerInfo[];
   isBusy(): boolean;
   isSwitchingSession(): boolean;
   setSwitchingSession(value: boolean): void;

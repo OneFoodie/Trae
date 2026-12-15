@@ -80,7 +80,26 @@ export interface BudgetSnapshot {
 }
 
 export interface EventMap {
-  'user.message': { text: string };
+  'user.message': {
+    text: string;
+    /** 去掉块标记后的纯文本（供界面渲染，text 保留原始输入不丢失）。 */
+    displayText?: string;
+    /** 用户消息内嵌的技能 / MCP 块，供消息列表还原块展示。 */
+    blocks?: Array<{ kind: 'skill' | 'mcp'; value: string }>;
+  };
+  'skill.loaded': {
+    name: string;
+    ok: boolean;
+    description?: string;
+    chars?: number;
+    error?: string;
+  };
+  'mcp.selected': {
+    name: string;
+    transport?: string;
+    ok: boolean;
+    error?: string;
+  };
   'session.state': { state: SessionState; todo: TodoItem[]; budget: BudgetSnapshot };
   'model.thinking': { delta: string };
   'model.delta': { text: string };

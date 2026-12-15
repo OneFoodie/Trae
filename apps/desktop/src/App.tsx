@@ -11,7 +11,14 @@ import {
   type ReactNode,
 } from 'react';
 import { api, isTauri } from './api';
+import {
+  ComposerEditor,
+  type ComposerEditorHandle,
+  type McpOption,
+  type SkillOption,
+} from './ComposerEditor';
 import { createTranslator } from './i18n.ts';
+import { DirectoryPicker } from './DirectoryPicker';
 import { GovernancePanel } from './GovernancePanel';
 import { Icon, type IconName } from './icons';
 import { MarkdownContent } from './MarkdownContent';
@@ -42,6 +49,8 @@ type CardKind =
   | 'assistant'
   | 'thinking'
   | 'tool'
+  | 'skill'
+  | 'mcp'
   | 'edit'
   | 'approval'
   | 'question'
@@ -62,6 +71,7 @@ interface UiCard {
   risk?: string;
   ok?: boolean;
   file?: string;
+  blocks?: Array<{ kind: string; value: string }>;
   hunks?: DiffHunk[];
   options?: string[];
   issues?: string[];
@@ -94,27 +104,6 @@ const SUGGESTIONS = [
   '检查 @src/auth.ts 的潜在问题与边界条件',
   '为 verifyPassword 补充单元测试并运行',
 ];
-
-function parsePromptRefs(text: string): Array<{ raw: string; label: string }> {
-  const refs: Array<{ raw: string; label: string }> = [];
-  const seen = new Set<string>();
-  for (const match of text.matchAll(/(^|\s)([@#])([^\s@#，。；：！？,;]+)/g)) {
-    const marker = match[2] as '@' | '#';
-    const value = (match[3] ?? '').replace(/[),.;!?，。；：！？、]+$/u, '');
-    if (value.length === 0) continue;
-    if (marker === '#' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) continue;
-    if (marker === '@' && value === 'workspace') continue;
-    const raw = `${marker}${value}`;
-    if (seen.has(raw)) continue;
-    seen.add(raw);
-    refs.push({ raw, label: raw });
-  }
-  return refs.slice(0, 8);
-}
-
-function removePromptRef(text: string, raw: string): string {
-  return text.replace(raw, '').replace(/[ \t]{2,}/g, ' ').trimStart();
-}
 
 function baseName(path: string): string {
   const parts = path.split(/[\\/]/);
@@ -231,6 +220,16 @@ function toolActivity(card: UiCard): { icon: IconName; label: string } {
         : '';
   const command = typeof input.command === 'string' ? input.command : '';
   const summary = card.text ?? '';
+  if (tool.startsWith('mcp:')) {
+    const body = tool.slice(4);
+    const slash = body.indexOf('/');
+    const server = slash >= 0 ? body.slice(0, slash) : body;
+    const mcpTool = slash >= 0 ? body.slice(slash + 1) : '';
+    return {
+      icon: 'blocks',
+      label: `${running ? '正在调用 MCP' : failed ? 'MCP 调用失败' : '已调用 MCP'} · ${server}${mcpTool ? `/${mcpTool}` : ''}`,
+    };
+  }
   switch (tool) {
     case 'read_file':
       return {
@@ -434,10 +433,55 @@ function deriveCards(events: LoomEvent[]): UiCard[] {
     const ev = events[i]!;
     const d = ev.data ?? {};
     switch (ev.type) {
-      case 'user.message':
+      case 'user.message': {
         flushText();
         flushThink();
-        cards.push({ key: `u-${i}`, kind: 'user', text: String(d.text ?? '') });
+        const rawBlocks = Array.isArray(d.blocks) ? (d.blocks as unknown[]) : [];
+        const blocks = rawBlocks.filter(
+          (block): block is { kind: string; value: string } =>
+            block !== null &&
+            typeof block === 'object' &&
+            typeof (block as { kind?: unknown }).kind === 'string' &&
+            typeof (block as { value?: unknown }).value === 'string',
+        );
+        const text = typeof d.displayText === 'string' ? d.displayText : String(d.text ?? '');
+        cards.push({
+          key: `u-${i}`,
+          kind: 'user',
+          text,
+          ...(blocks.length > 0 ? { blocks } : {}),
+        });
+        break;
+      }
+      case 'skill.loaded':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `sk-${i}`,
+          kind: 'skill',
+          ok: d.ok === true,
+          title: `Skill · ${String(d.name ?? '')}`,
+          text:
+            d.ok === true
+              ? `已加载技能正文${typeof d.chars === 'number' ? `（${d.chars} 字符）` : ''}${
+                  typeof d.description === 'string' && d.description ? ` · ${d.description}` : ''
+                }`
+              : `加载失败：${String(d.error ?? '')}`,
+        });
+        break;
+      case 'mcp.selected':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `mc-${i}`,
+          kind: 'mcp',
+          ok: d.ok === true,
+          title: `MCP · ${String(d.name ?? '')}`,
+          text:
+            d.ok === true
+              ? `已选择 MCP 服务器（${String(d.transport ?? 'stdio')}），运行时按需调用其工具`
+              : `不可用：${String(d.error ?? '')}`,
+        });
         break;
       case 'model.thinking':
         flushText();
@@ -1010,6 +1054,9 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [governanceOpen, setGovernanceOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [skills, setSkills] = useState<SkillOption[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpOption[]>([]);
   const [uiPrefs, setUiPrefs] = useState<UiPrefs>(() => loadUiPrefs());
   const tr = useMemo(() => createTranslator(uiPrefs.locale), [uiPrefs.locale]);
 
@@ -1052,7 +1099,7 @@ export default function App() {
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<ComposerEditorHandle | null>(null);
   const eventsRef = useRef<LoomEvent[]>([]);
   const filesRef = useRef<Record<string, string>>({});
   const draftsRef = useRef<Record<string, string>>({});
@@ -1228,7 +1275,73 @@ export default function App() {
     setGitDiff(null);
     setNotice(null);
     setPrompt('');
+    composerRef.current?.clear();
   }, []);
+
+  // 工作区变化时刷新可插入的 Skill / MCP 块数据源。
+  useEffect(() => {
+    if (!ready || !info?.workspaceRoot) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(api('/api/blocks/skills'));
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { skills?: SkillOption[] };
+          if (!cancelled) setSkills(Array.isArray(data.skills) ? data.skills : []);
+        }
+      } catch {
+        // 忽略 Skill 列表读取失败，输入框仍可插入文件块。
+      }
+      try {
+        const res = await fetch(api('/api/blocks/mcp'));
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { servers?: McpOption[] };
+          if (!cancelled) setMcpServers(Array.isArray(data.servers) ? data.servers : []);
+        }
+      } catch {
+        // 忽略 MCP 列表读取失败。
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [ready, info?.workspaceRoot]);
+
+  const switchWorkspace = useCallback(
+    async (target: string) => {
+      setSwitchingSession(true);
+      setNotice(null);
+      try {
+        const res = await fetch(api('/api/workspace/switch'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path: target }),
+        });
+        const data = (await res.json().catch(() => ({}))) as Partial<StateResponse> & { error?: string };
+        if (!res.ok || !data.workspaceRoot) {
+          throw new Error(data.error ?? '切换工作区失败');
+        }
+        setOpenTabs([]);
+        setActiveFile(null);
+        setFiles({});
+        setDrafts({});
+        setEditingFile(null);
+        setTree([]);
+        setExpandedDirs({});
+        setChangedFiles({});
+        setGitStatus(null);
+        setGitDiff(null);
+        setSearchResults([]);
+        applySessionState(data as StateResponse);
+        await refreshTree();
+        void refreshGit();
+        void refreshSessions();
+      } finally {
+        setSwitchingSession(false);
+      }
+    },
+    [applySessionState, refreshTree, refreshGit, refreshSessions],
+  );
 
   const createSession = useCallback(async () => {
     if (switchingSession) return;
@@ -1526,7 +1639,17 @@ export default function App() {
   }, []);
 
   const cards = useMemo(() => deriveCards(events), [events]);
-  const promptRefs = useMemo(() => parsePromptRefs(prompt), [prompt]);
+  const filePaths = useMemo(() => {
+    const out: string[] = [];
+    const walk = (nodes: TreeNode[]): void => {
+      for (const node of nodes) {
+        if (node.kind === 'file') out.push(node.path);
+        else if (node.children) walk(node.children);
+      }
+    };
+    walk(tree);
+    return out.slice(0, 500);
+  }, [tree]);
   const reviewLocked = useMemo(() => Object.keys(pendingReviewFiles).length > 0, [pendingReviewFiles]);
   const displayState = reviewLocked
     ? 'review'
@@ -1617,6 +1740,7 @@ export default function App() {
       return;
     }
     setPrompt('');
+    composerRef.current?.clear();
     setBusy(true);
     setNotice(null);
     try {
@@ -2193,7 +2317,33 @@ export default function App() {
     if (card.kind === 'user') {
       return (
         <div key={card.key} className="msg user-msg">
-          <div className="user-bubble">{card.text}</div>
+          <div className="user-bubble">
+            {card.blocks && card.blocks.length > 0 && (
+              <div className="user-blocks">
+                {card.blocks.map((block) => (
+                  <span key={`${block.kind}:${block.value}`} className={`inline-block-chip kind-${block.kind}`}>
+                    {block.kind === 'skill' ? `Skill · ${block.value}` : `MCP · ${block.value}`}
+                  </span>
+                ))}
+              </div>
+            )}
+            {card.text ? <span className="user-bubble-text">{card.text}</span> : null}
+          </div>
+        </div>
+      );
+    }
+    if (card.kind === 'skill' || card.kind === 'mcp') {
+      const failed = card.ok === false;
+      return (
+        <div key={card.key} className={`sys-card asset ${card.kind}-card ${failed ? 'error' : ''}`}>
+          <Icon name={card.kind === 'skill' ? 'reader' : 'blocks'} size={13} />
+          <div>
+            <div className="sys-title">
+              {card.title}
+              {failed ? ' · 失败' : ''}
+            </div>
+            <div className="sys-detail">{card.text}</div>
+          </div>
         </div>
       );
     }
@@ -2446,20 +2596,39 @@ export default function App() {
               <>
                 <div className="sidebar-head">
                   <span>资源管理器</span>
-                  <button
-                    type="button"
-                    className="icon-btn tiny"
-                    title="刷新文件树"
-                    onClick={() => void refreshTree()}
-                  >
-                    <Icon name="refresh" size={12} />
-                  </button>
+                  <div className="sidebar-head-actions">
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      title="切换工作区目录"
+                      onClick={() => setPickerOpen(true)}
+                    >
+                      <Icon name="folderOpen" size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      title="刷新文件树"
+                      onClick={() => void refreshTree()}
+                    >
+                      <Icon name="refresh" size={12} />
+                    </button>
+                  </div>
                 </div>
                 <div className="tree-toolbar" title={info?.workspaceRoot}>
                   <span className="workspace-label">
                     <Icon name="folderOpen" size={12} />
                     {workspaceName}
                   </span>
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="ghost-sm tree-switch-btn"
+                    title="切换工作区目录"
+                    onClick={() => setPickerOpen(true)}
+                  >
+                    切换
+                  </button>
                 </div>
                 <div className="tree-scroll">
                   {tree.length === 0 ? (
@@ -3176,7 +3345,7 @@ export default function App() {
                         key={suggestion}
                         type="button"
                         onClick={() => {
-                          setPrompt(suggestion);
+                          composerRef.current?.setText(suggestion);
                           requestAnimationFrame(() => composerRef.current?.focus());
                         }}
                       >
@@ -3254,21 +3423,15 @@ export default function App() {
                 </div>
               )}
               <div className="composer">
-                <textarea
+                <ComposerEditor
                   ref={composerRef}
-                  id="loom-composer"
-                  name="loom-composer"
-                  value={prompt}
-                  rows={2}
-                  onChange={(event) => setPrompt(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                      event.preventDefault();
-                      void send();
-                    }
-                  }}
-                  placeholder={tr('composer.placeholder', { mode: agentMode })}
                   disabled={busy}
+                  placeholder={tr('composer.placeholder', { mode: agentMode })}
+                  filePaths={filePaths}
+                  skills={skills}
+                  mcpServers={mcpServers}
+                  onChange={setPrompt}
+                  onSubmit={() => void send()}
                 />
                 <div className="composer-bar">
                   <div className="composer-left">
@@ -3276,18 +3439,6 @@ export default function App() {
                       <span className="chip-dot accent" />
                       @workspace
                     </span>
-                    {promptRefs.map((ref) => (
-                      <button
-                        key={ref.raw}
-                        type="button"
-                        className="context-chip ref-chip"
-                        title="点击移除引用"
-                        onClick={() => setPrompt((prev) => removePromptRef(prev, ref.raw))}
-                      >
-                        {ref.label}
-                        <Icon name="close" size={9} />
-                      </button>
-                    ))}
                     <button
                       type="button"
                       className="mode-chip"
@@ -3404,6 +3555,12 @@ export default function App() {
         />
       )}
       {governanceOpen && <GovernancePanel onClose={() => setGovernanceOpen(false)} />}
+      <DirectoryPicker
+        open={pickerOpen}
+        current={info?.workspaceRoot}
+        onClose={() => setPickerOpen(false)}
+        onSelect={switchWorkspace}
+      />
     </div>
   );
 }

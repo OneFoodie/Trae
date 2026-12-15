@@ -33,6 +33,15 @@ import { deriveSessionTitle, reconstructHistory, type SessionMeta } from './doma
 import { resolvePromptReferences } from './application/prompt-reference-resolver.ts';
 import { MemoryService } from './application/memory-service.ts';
 import { SettingsService } from './application/settings-service.ts';
+import type { TerminalPort } from './application/ports.ts';
+import { listDirectories, resolveFsRoots, resolveWorkspaceTarget } from './infrastructure/fs-browser.ts';
+import {
+  composePromptWithBlocks,
+  listMcpServers,
+  listSkills,
+  readSkill,
+} from './infrastructure/block-sources.ts';
+import { extractBlockMarkers, parseUserBlocks } from './domain/blocks.ts';
 import { readAuditRecords } from './infrastructure/audit-reader.ts';
 import { readGitDiff, readGitStatus } from './infrastructure/git.ts';
 import { MemoryFileRepository } from './infrastructure/memory-file-repository.ts';
@@ -52,6 +61,7 @@ import { handleSettingsRoutes } from './interfaces/http/routes/settings-routes.t
 import { handleTaskRoutes } from './interfaces/http/routes/task-routes.ts';
 import { handleTerminalRoutes } from './interfaces/http/routes/terminal-routes.ts';
 import { handleWorkspaceRoutes } from './interfaces/http/routes/workspace-routes.ts';
+import { handleFsRoutes } from './interfaces/http/routes/fs-routes.ts';
 
 export interface StartUiServerOptions {
   workspaceRoot?: string;
@@ -178,7 +188,8 @@ function buildProvider(settings: EffectiveSettings): { provider: ModelProvider; 
 
 /** 组合根：初始化配置/基础设施，装配应用服务与 HTTP 接口层后启动桥接服务。 */
 export async function startUiServer(options: StartUiServerOptions = {}): Promise<UiServerHandle> {
-  const workspaceRoot = resolveWorkspaceRoot(options.workspaceRoot ?? process.env.LOOM_UI_REPO);
+  const initialWorkspaceRoot = resolveWorkspaceRoot(options.workspaceRoot ?? process.env.LOOM_UI_REPO);
+  const fsRoots = resolveFsRoots(process.env.LOOM_FS_ROOTS, initialWorkspaceRoot);
   const staticDir = path.resolve(
     options.staticDir ?? process.env.LOOM_UI_DIST ?? fileURLToPath(new URL('../dist', import.meta.url)),
   );
@@ -191,7 +202,6 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     new FileSettingsRepository(settingsPath),
     process.env,
   );
-  const memoryService = new MemoryService(new MemoryFileRepository(workspaceRoot));
   const builtProvider = options.provider
     ? {
         provider: options.provider,
@@ -239,8 +249,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
           baseUrl: effectiveSettings.embeddingBaseUrl,
         })
       : undefined;
-  const searchStack = createSearchStack({
-    workspaceRoot,
+  const searchOptions = {
     ...(options.indexDir ?? process.env.LOOM_INDEX_DIR
       ? { indexDir: options.indexDir ?? process.env.LOOM_INDEX_DIR }
       : {}),
@@ -255,9 +264,9 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       : {}),
     rerankModel: effectiveSettings.rerankModel,
     ...(embeddingProvider ? { embeddingProvider } : {}),
-    onRerankError: (err) =>
+    onRerankError: (err: unknown) =>
       console.error('[ui][rerank] 调用失败，保留启发式排序:', err instanceof Error ? err.message : err),
-  });
+  };
 
   const pendingApprovals = new Map<string, (value: ApprovalResult) => void>();
   const approval: ApprovalHandler = (request) =>
@@ -306,14 +315,42 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
 
   const sseClients = new Set<ServerResponse>();
   const terminalClients = new Set<ServerResponse>();
-  const terminals =
-    options.terminal ??
-    new TerminalManager({
-      cwd: workspaceRoot,
-      ...(effectiveSettings.terminalShell
-        ? { shell: { file: effectiveSettings.terminalShell, args: [] } }
-        : {}),
-    });
+
+  /** 工作区作用域：随目录切换整体重建，避免索引/终端/记忆残留旧根目录。 */
+  interface WorkspaceScope {
+    root: string;
+    memoryService: MemoryService;
+    searchStack: ReturnType<typeof createSearchStack>;
+    terminals: TerminalPort;
+  }
+
+  const ownsTerminals = options.terminal === undefined;
+  const createWorkspaceScope = async (root: string): Promise<WorkspaceScope> => ({
+    root,
+    memoryService: new MemoryService(new MemoryFileRepository(root)),
+    searchStack: createSearchStack({ workspaceRoot: root, ...searchOptions }),
+    terminals:
+      options.terminal ??
+      new TerminalManager({
+        cwd: root,
+        ...(effectiveSettings.terminalShell
+          ? { shell: { file: effectiveSettings.terminalShell, args: [] } }
+          : {}),
+      }),
+  });
+
+  const disposeWorkspaceScope = (target: WorkspaceScope): void => {
+    if (ownsTerminals) {
+      try {
+        target.terminals.dispose();
+      } catch {
+        // 终端释放失败不影响切换流程
+      }
+    }
+    target.searchStack.vectorStore.close?.();
+  };
+
+  let scope = await createWorkspaceScope(initialWorkspaceRoot);
 
   let busy = false;
   let switchingSession = false;
@@ -372,7 +409,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
   const buildRuntime = async (sid: string): Promise<AgentRuntime> => {
     const history = reconstructHistory(await sessions.readEvents(sid));
     return new AgentRuntime({
-      workspaceRoot,
+      workspaceRoot: scope.root,
       provider,
       sessionId: sid,
       approval,
@@ -387,9 +424,9 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       ...(criticRunner ? { critic: criticRunner } : {}),
       ...(history.length > 0 ? { initialHistory: history } : {}),
       ...(summarizer ? { summarizer } : {}),
-      ...(searchStack.searchReranker ? { searchReranker: searchStack.searchReranker } : {}),
-      embeddingProvider: searchStack.embeddingProvider,
-      vectorStore: searchStack.vectorStore,
+      ...(scope.searchStack.searchReranker ? { searchReranker: scope.searchStack.searchReranker } : {}),
+      embeddingProvider: scope.searchStack.embeddingProvider,
+      vectorStore: scope.searchStack.vectorStore,
     });
   };
 
@@ -402,9 +439,9 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       handleSessionEvent(meta, event as { type: string; data?: Record<string, unknown> });
     });
 
-  const existingSessions = await sessions.list(workspaceRoot);
+  const existingSessions = await sessions.list(scope.root);
   let activeMeta: SessionMeta =
-    existingSessions.length > 0 ? existingSessions[0]! : await sessions.create({ workspaceRoot });
+    existingSessions.length > 0 ? existingSessions[0]! : await sessions.create({ workspaceRoot: scope.root });
   let sessionId = activeMeta.id;
   initialSessionId = sessionId;
   let runtime = await buildRuntime(sessionId);
@@ -439,6 +476,68 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     closeEventStreams();
   };
 
+  const switchWorkspace = async (target: string): Promise<UiStateSnapshot> => {
+    const nextRoot = await resolveWorkspaceTarget(target, fsRoots);
+    if (nextRoot === scope.root) return snapshot();
+    if (busy) throw new Error('当前有任务在运行，请等待完成后再切换工作区');
+    if (switchingSession) throw new Error('会话切换中，请稍候');
+    switchingSession = true;
+    const previousScope = scope;
+    let nextScope: WorkspaceScope | undefined;
+    let nextRuntime: AgentRuntime | undefined;
+    let nextUnsubscribe: (() => void) | undefined;
+    try {
+      await flushMetaSaves();
+      nextScope = await createWorkspaceScope(nextRoot);
+      scope = nextScope;
+      const candidates = await sessions.list(nextRoot);
+      const meta = candidates.length > 0 ? candidates[0]! : await sessions.create({ workspaceRoot: nextRoot });
+      nextRuntime = await buildRuntime(meta.id);
+      nextUnsubscribe = bindRuntime(nextRuntime, meta);
+      const previousRuntime = runtime;
+      const previousUnsubscribe = unsubscribeBus;
+      sessionId = meta.id;
+      activeMeta = meta;
+      runtime = nextRuntime;
+      unsubscribeBus = nextUnsubscribe;
+      previousUnsubscribe?.();
+      try {
+        await previousRuntime.close();
+      } catch (err) {
+        console.error('[ui][workspace] 关闭旧运行时失败:', err instanceof Error ? err.message : String(err));
+      }
+      disposeWorkspaceScope(previousScope);
+      for (const client of terminalClients) {
+        try {
+          client.end();
+        } catch {
+          // ignore
+        }
+      }
+      terminalClients.clear();
+      closeEventStreams();
+      broadcastEvent({
+        type: 'workspace.switched',
+        data: { workspaceRoot: nextRoot, sessionId: meta.id },
+      });
+      return snapshot();
+    } catch (err) {
+      if (scope === nextScope) scope = previousScope;
+      nextUnsubscribe?.();
+      if (nextRuntime) {
+        try {
+          await nextRuntime.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (nextScope) disposeWorkspaceScope(nextScope);
+      throw err;
+    } finally {
+      switchingSession = false;
+    }
+  };
+
   const sessionSummary = (meta: SessionMeta): SessionSummaryDto => ({
     id: meta.id,
     title: meta.title,
@@ -451,17 +550,17 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
   const snapshot = (): UiStateSnapshot => ({
     sessionId,
     sessionTitle: activeMeta.title,
-    workspaceRoot,
-    workspaceName: path.basename(workspaceRoot),
+    workspaceRoot: scope.root,
+    workspaceName: path.basename(scope.root),
     provider: provider.name,
     providerStatus,
     promptVersion: selectPromptVersion(sessionId),
     roles: roleModels,
     sandbox: runtime.sandbox.tier,
     search: {
-      vector: searchStack.vectorLabel,
-      rerank: searchStack.rerankLabel ?? null,
-      embedding: searchStack.embeddingProvider.name,
+      vector: scope.searchStack.vectorLabel,
+      rerank: scope.searchStack.rerankLabel ?? null,
+      embedding: scope.searchStack.embeddingProvider.name,
     },
     summaryModel: summarizer ? summaryModel : null,
     state: runtime.currentState,
@@ -476,19 +575,58 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     activeController = new AbortController();
     const activeRuntime = runtime;
     try {
-      activeRuntime.bus.append(sessionId, 'user.message', { text: prompt });
-      const classification = classifyTaskIntent(prompt);
+      const markers = extractBlockMarkers(prompt);
+      const blocks = parseUserBlocks(prompt);
+      // 先落盘用户消息（保留原始输入与结构化块），保证消息列表不丢失。
+      activeRuntime.bus.append(sessionId, 'user.message', {
+        text: prompt,
+        displayText: markers.text,
+        ...(blocks.length > 0 ? { blocks } : {}),
+      });
+      for (const name of markers.skills) {
+        try {
+          const skill = await readSkill(scope.root, name);
+          activeRuntime.bus.append(sessionId, 'skill.loaded', {
+            name: skill.info.name,
+            ok: true,
+            description: skill.info.description,
+            chars: skill.content.length,
+          });
+        } catch (err) {
+          activeRuntime.bus.append(sessionId, 'skill.loaded', {
+            name,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      const mcpCatalog = listMcpServers(effectiveSettings);
+      for (const name of markers.mcp) {
+        const server = mcpCatalog.find((item) => item.name === name);
+        activeRuntime.bus.append(
+          sessionId,
+          'mcp.selected',
+          server
+            ? { name, transport: server.transport, ok: true }
+            : { name, ok: false, error: '未配置该 MCP 服务器' },
+        );
+      }
+      const effectivePrompt = await composePromptWithBlocks(prompt, {
+        workspaceRoot: scope.root,
+        settings: effectiveSettings,
+      });
+      const classification = classifyTaskIntent(effectivePrompt);
       activeRuntime.bus.append(sessionId, 'task.classified', classification);
-      const references = await resolvePromptReferences(prompt, {
+      const references = await resolvePromptReferences(markers.text, {
         workspace: activeRuntime.sandbox.workspace,
         searchSymbol: (query) => activeRuntime.codeIndex.search(query, { limit: 5 }),
         git: {
-          status: () => readGitStatus(workspaceRoot),
+          status: () => readGitStatus(scope.root),
           diff: (relPath, opts) =>
-            readGitDiff(workspaceRoot, relPath, activeRuntime.sandbox.workspace, { staged: opts.staged }),
+            readGitDiff(scope.root, relPath, activeRuntime.sandbox.workspace, { staged: opts.staged }),
         },
       });
-      const result = await activeRuntime.runTask(prompt, {
+      const result = await activeRuntime.runTask(effectivePrompt, {
         signal: activeController.signal,
         retrieval: classification.needsRetrieval,
         ...(references.length > 0 ? { references } : {}),
@@ -519,14 +657,20 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
   };
 
   const ctx: UiHttpContext = {
-    workspaceRoot,
+    get workspaceRoot() {
+      return scope.root;
+    },
     staticDir,
     sessionsDir,
     auditDir,
     settingsService,
-    memoryService,
+    get memoryService() {
+      return scope.memoryService;
+    },
     sessions,
-    terminals,
+    get terminals() {
+      return scope.terminals;
+    },
     checkpoints,
     sseClients,
     terminalClients,
@@ -544,6 +688,11 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     getRuntime: () => runtime,
     getSessionId: () => sessionId,
     getActiveMeta: () => activeMeta,
+    listDirectories: (requested) => listDirectories(requested, fsRoots),
+    switchWorkspace,
+    listSkills: () => listSkills(scope.root),
+    readSkill: (name) => readSkill(scope.root, name),
+    listMcpServers: () => listMcpServers(effectiveSettings),
     isBusy: () => busy,
     isSwitchingSession: () => switchingSession,
     setSwitchingSession: (value) => {
@@ -573,9 +722,9 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
         auditFile,
       });
     },
-    readGitStatus: () => readGitStatus(workspaceRoot),
+    readGitStatus: () => readGitStatus(scope.root),
     readGitDiff: (relPath, staged) =>
-      readGitDiff(workspaceRoot, relPath, runtime.sandbox.workspace, { staged }),
+      readGitDiff(scope.root, relPath, runtime.sandbox.workspace, { staged }),
   };
 
   const server = http.createServer((req, res) => {
@@ -601,6 +750,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     const url = new URL(req.url ?? '/', 'http://localhost');
     const routes = [
       handleWorkspaceRoutes,
+      handleFsRoutes,
       handleGitRoutes,
       handleGovernanceRoutes,
       handleSessionRoutes,
@@ -628,7 +778,9 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
   return {
     port,
     url: `http://${options.host ?? '127.0.0.1'}:${port}`,
-    workspaceRoot,
+    get workspaceRoot() {
+      return scope.root;
+    },
     close: async () => {
       for (const client of sseClients) {
         try {
@@ -646,7 +798,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
         }
       }
       terminalClients.clear();
-      terminals.dispose();
+      disposeWorkspaceScope(scope);
       for (const finish of pendingApprovals.values()) finish({ approved: false });
       activeController?.abort();
       unsubscribeBus?.();
@@ -654,7 +806,6 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       await flushMetaSaves();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await runtime.close();
-      searchStack.vectorStore.close?.();
     },
   };
 }
