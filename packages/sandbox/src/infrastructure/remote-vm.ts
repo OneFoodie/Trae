@@ -71,7 +71,6 @@ export class RemoteVmSandbox implements Sandbox {
       timedOut = true;
       controller.abort();
     }, timeoutMs);
-    timer.unref();
 
     const fail = (stderr: string): ExecResult => ({
       ok: false,
