@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Run tests (cross-platform matrix)
+        run: npm test
+
+      - name: Build desktop frontend
+        run: npm run build --workspace @loom/desktop
+
+      - name: Build bridge bundle (native deps for current platform)
+        run: npm run build:bridge --workspace @loom/desktop
+
+      - name: Verify bridge bundle
+        run: npm run verify:bridge --workspace @loom/desktop
+
+      - name: Setup Rust
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Tauri shell tests
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

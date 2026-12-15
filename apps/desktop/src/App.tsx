@@ -1,0 +1,3409 @@
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
+import { api, isTauri } from './api';
+import { createTranslator } from './i18n.ts';
+import { GovernancePanel } from './GovernancePanel';
+import { Icon, type IconName } from './icons';
+import { MarkdownContent } from './MarkdownContent';
+import { SettingsPanel } from './SettingsPanel';
+import { loadUiPrefs, saveUiPrefs, type UiPrefs } from './ui-prefs';
+import type {
+  DiffHunk,
+  GitChangeStatus,
+  GitDiffResponse,
+  GitFileChange,
+  GitStatusResponse,
+  LoomEvent,
+  SearchResult,
+  SessionSummary,
+  SessionsResponse,
+  StateResponse,
+  TodoItem,
+  TreeNode,
+} from './types';
+
+// 终端面板按需加载，避免 xterm 体积拖慢首屏。
+const TerminalPanel = lazy(() =>
+  import('./TerminalPanel').then((module) => ({ default: module.TerminalPanel })),
+);
+
+type CardKind =
+  | 'user'
+  | 'assistant'
+  | 'thinking'
+  | 'tool'
+  | 'edit'
+  | 'approval'
+  | 'question'
+  | 'replan'
+  | 'undo'
+  | 'critic'
+  | 'error'
+  | 'summary'
+  | 'plan';
+
+interface UiCard {
+  key: string;
+  kind: CardKind;
+  text?: string;
+  title?: string;
+  tool?: string;
+  callId?: string;
+  risk?: string;
+  ok?: boolean;
+  file?: string;
+  hunks?: DiffHunk[];
+  options?: string[];
+  issues?: string[];
+  input?: unknown;
+  outcome?: string;
+  todo?: TodoItem[];
+}
+
+type SidebarTab = 'explorer' | 'search' | 'git' | 'sessions';
+type BottomTab = 'terminal' | 'output' | 'problems';
+type AgentMode = 'Agent' | 'Chat' | 'Builder';
+
+const KEYWORDS = new Set([
+  'export', 'import', 'from', 'function', 'return', 'if', 'else', 'const', 'let', 'var', 'class',
+  'interface', 'type', 'enum', 'extends', 'implements', 'async', 'await', 'new', 'throw', 'try',
+  'catch', 'finally', 'for', 'while', 'switch', 'case', 'break', 'continue', 'default', 'public',
+  'private', 'protected', 'static', 'readonly', 'abstract', 'true', 'false', 'null', 'undefined',
+  'this', 'super', 'in', 'of', 'as', 'def', 'lambda', 'pass', 'with', 'yield', 'raise', 'elif',
+  'func', 'package', 'struct', 'map', 'fn', 'pub', 'mut', 'use', 'match', 'impl', 'trait', 'mod',
+]);
+
+const TYPES = new Set([
+  'string', 'number', 'boolean', 'void', 'any', 'unknown', 'never', 'object', 'Promise', 'Array',
+  'Record', 'string', 'number', 'String', 'Number', 'Boolean', 'void', 'int', 'float', 'double',
+  'bool', 'char', 'byte', 'usize', 'i32', 'u32', 'Result', 'Option',
+]);
+
+const SUGGESTIONS = [
+  '解释 @src/auth.ts 中的 verifyPassword',
+  '检查 @src/auth.ts 的潜在问题与边界条件',
+  '为 verifyPassword 补充单元测试并运行',
+];
+
+function parsePromptRefs(text: string): Array<{ raw: string; label: string }> {
+  const refs: Array<{ raw: string; label: string }> = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(/(^|\s)([@#])([^\s@#，。；：！？,;]+)/g)) {
+    const marker = match[2] as '@' | '#';
+    const value = (match[3] ?? '').replace(/[),.;!?，。；：！？、]+$/u, '');
+    if (value.length === 0) continue;
+    if (marker === '#' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) continue;
+    if (marker === '@' && value === 'workspace') continue;
+    const raw = `${marker}${value}`;
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    refs.push({ raw, label: raw });
+  }
+  return refs.slice(0, 8);
+}
+
+function removePromptRef(text: string, raw: string): string {
+  return text.replace(raw, '').replace(/[ \t]{2,}/g, ' ').trimStart();
+}
+
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] ?? path;
+}
+
+function extOf(path: string): string {
+  const name = baseName(path);
+  const idx = name.lastIndexOf('.');
+  return idx > 0 ? name.slice(idx + 1).toLowerCase() : '';
+}
+
+function fileGlyph(path: string): string {
+  const ext = extOf(path);
+  switch (ext) {
+    case 'ts':
+    case 'tsx':
+      return 'TS';
+    case 'js':
+    case 'jsx':
+    case 'mjs':
+      return 'JS';
+    case 'json':
+      return '{}';
+    case 'md':
+      return 'MD';
+    case 'css':
+      return '#';
+    case 'html':
+      return '<>';
+    case 'py':
+      return 'PY';
+    case 'rs':
+      return 'RS';
+    case 'go':
+      return 'GO';
+    case 'sh':
+      return '$';
+    default:
+      return ext.length > 0 ? ext.slice(0, 2).toUpperCase() : '·';
+  }
+}
+
+function fileClass(path: string): string {
+  const ext = extOf(path);
+  if (ext === 'ts' || ext === 'tsx') return 'ext-ts';
+  if (ext === 'js' || ext === 'jsx' || ext === 'mjs') return 'ext-js';
+  if (ext === 'json') return 'ext-json';
+  if (ext === 'md') return 'ext-md';
+  if (ext === 'css') return 'ext-css';
+  if (ext === 'py') return 'ext-py';
+  return 'ext-other';
+}
+
+function fileLanguage(path: string): string {
+  const ext = extOf(path);
+  const map: Record<string, string> = {
+    ts: 'TypeScript', tsx: 'TypeScript React', js: 'JavaScript', jsx: 'JavaScript React',
+    json: 'JSON', md: 'Markdown', css: 'CSS', html: 'HTML', py: 'Python', rs: 'Rust',
+    go: 'Go', c: 'C', h: 'C Header', cs: 'C#', java: 'Java', sh: 'Shell', yml: 'YAML', yaml: 'YAML',
+  };
+  return map[ext] ?? (ext ? ext.toUpperCase() : 'Plain Text');
+}
+
+function shortVector(label?: string | null): string {
+  if (!label) return '-';
+  return label.startsWith('sqlite') ? 'sqlite' : label;
+}
+
+function stateLabel(state?: string): string {
+  switch (state) {
+    case 'running':
+      return '运行中';
+    case 'idle':
+      return '空闲';
+    case 'thinking':
+      return '思考中';
+    case 'streaming':
+      return '输出中';
+    case 'tool_running':
+      return '执行工具';
+    case 'awaiting_approval':
+      return '等待审批';
+    case 'awaiting_user':
+      return '等待回答';
+    case 'review':
+      return '待审阅';
+    case 'paused':
+      return '已暂停';
+    case 'completed':
+      return '已完成';
+    case 'error':
+      return '出错';
+    default:
+      return state ?? '连接中';
+  }
+}
+
+/** 将工具事件转换为参考图风格的活动行：图标 + 简短描述（已读取/找到/正在运行…）。 */
+function toolActivity(card: UiCard): { icon: IconName; label: string } {
+  const tool = card.tool ?? 'tool';
+  const running = card.ok === undefined;
+  const failed = card.ok === false;
+  const input =
+    card.input && typeof card.input === 'object' && !Array.isArray(card.input)
+      ? (card.input as Record<string, unknown>)
+      : {};
+  const path = typeof input.path === 'string' ? input.path : '';
+  const pattern =
+    typeof input.pattern === 'string'
+      ? input.pattern
+      : typeof input.query === 'string'
+        ? input.query
+        : '';
+  const command = typeof input.command === 'string' ? input.command : '';
+  const summary = card.text ?? '';
+  switch (tool) {
+    case 'read_file':
+      return {
+        icon: 'reader',
+        label: `${running ? '正在读取' : failed ? '读取失败' : '已读取'} ${path || card.title || ''}`.trim(),
+      };
+    case 'grep': {
+      if (running) return { icon: 'search', label: `正在搜索 ${pattern}`.trim() };
+      if (failed) return { icon: 'search', label: `搜索失败 ${pattern}`.trim() };
+      const count = /^(\d+)\s*处命中/.exec(summary)?.[1];
+      return {
+        icon: 'search',
+        label: count ? `找到 ${count} 行 ${pattern}`.trim() : summary || `搜索 ${pattern}`.trim(),
+      };
+    }
+    case 'search_code':
+      if (running) return { icon: 'search', label: `正在检索 ${pattern}`.trim() };
+      if (failed) return { icon: 'search', label: `检索失败 ${pattern}`.trim() };
+      return { icon: 'search', label: `${summary || '检索代码'}${pattern ? ` · ${pattern}` : ''}` };
+    case 'glob':
+      if (running) return { icon: 'search', label: `正在匹配 ${pattern}`.trim() };
+      return { icon: 'search', label: `${failed ? '匹配失败' : summary || '匹配文件'}${pattern ? ` · ${pattern}` : ''}` };
+    case 'list_dir':
+      return {
+        icon: 'folder',
+        label: `${running ? '正在查看' : failed ? '查看失败' : '已查看'} ${path || '.'}`.trim(),
+      };
+    case 'run_command':
+      return {
+        icon: 'terminal',
+        label: `${running ? '正在运行' : failed ? '运行失败' : '已运行'} ${command || card.title || ''}`.trim(),
+      };
+    case 'edit_file':
+    case 'apply_patch':
+    case 'write_file':
+      return {
+        icon: 'edit',
+        label: `${running ? '正在修改' : failed ? '修改失败' : '已修改'} ${path || summary}`.trim(),
+      };
+    case 'fetch_url':
+      return {
+        icon: 'search',
+        label: `${running ? '正在抓取' : failed ? '抓取失败' : '已抓取'} ${typeof input.url === 'string' ? input.url : ''}`.trim(),
+      };
+    case 'skill':
+      return {
+        icon: 'reader',
+        label: `${running ? '正在加载技能' : failed ? '技能加载失败' : '已加载技能'} ${typeof input.name === 'string' ? input.name : ''}`.trim(),
+      };
+    default:
+      return {
+        icon: 'file',
+        label: `${running ? '正在运行' : failed ? '失败' : '已完成'} ${tool}${summary && !running ? ` · ${summary}` : ''}`,
+      };
+  }
+}
+
+function outcomeLabel(outcome?: string): string {
+  switch (outcome) {
+    case 'completed':
+      return '完成';
+    case 'interrupted':
+      return '已中断';
+    case 'cancelled':
+      return '已取消';
+    case 'max_turns':
+      return '达到轮次上限';
+    case 'stalled':
+      return '任务停滞';
+    case 'error':
+      return '失败';
+    default:
+      return outcome ?? '结束';
+  }
+}
+
+function formatSessionTime(ts: number): string {
+  if (!Number.isFinite(ts)) return '';
+  const diff = Math.max(0, Date.now() - ts);
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  const date = new Date(ts);
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  const hour = String(date.getHours()).padStart(2, '0');
+  const minute = String(date.getMinutes()).padStart(2, '0');
+  return `${month}-${day} ${hour}:${minute}`;
+}
+
+function gitStatusMeta(status: GitChangeStatus): { letter: string; label: string } {
+  switch (status) {
+    case 'added':
+      return { letter: 'A', label: '新增' };
+    case 'deleted':
+      return { letter: 'D', label: '已删除' };
+    case 'renamed':
+      return { letter: 'R', label: '重命名' };
+    case 'untracked':
+      return { letter: 'U', label: '未跟踪' };
+    case 'conflict':
+      return { letter: '!', label: '冲突' };
+    default:
+      return { letter: 'M', label: '已修改' };
+  }
+}
+
+interface DiffRow {
+  kind: 'add' | 'del' | 'ctx' | 'hunk' | 'meta';
+  oldNo: string;
+  newNo: string;
+  text: string;
+}
+
+function parseDiffRows(diff: string): DiffRow[] {
+  const rows: DiffRow[] = [];
+  let oldNo = 0;
+  let newNo = 0;
+  let inHunk = false;
+  for (const line of diff.split('\n')) {
+    if (line.length === 0) continue;
+    if (line.startsWith('@@')) {
+      const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (match) {
+        oldNo = Number(match[1]);
+        newNo = Number(match[2]);
+      }
+      inHunk = true;
+      rows.push({ kind: 'hunk', oldNo: '', newNo: '', text: line });
+    } else if (!inHunk) {
+      rows.push({ kind: 'meta', oldNo: '', newNo: '', text: line });
+    } else if (line.startsWith('+')) {
+      rows.push({ kind: 'add', oldNo: '', newNo: String(newNo++), text: line.slice(1) });
+    } else if (line.startsWith('-')) {
+      rows.push({ kind: 'del', oldNo: String(oldNo++), newNo: '', text: line.slice(1) });
+    } else if (line.startsWith(' ')) {
+      rows.push({ kind: 'ctx', oldNo: String(oldNo++), newNo: String(newNo++), text: line.slice(1) });
+    } else {
+      rows.push({ kind: 'meta', oldNo: '', newNo: '', text: line });
+    }
+  }
+  return rows;
+}
+
+function highlightLine(line: string, ext: string): ReactNode {
+  if (line.length === 0) return '\u00a0';
+  const hashComment = ['py', 'sh', 'ps1', 'rb', 'yml', 'yaml', 'toml'].includes(ext);
+  const commentAlt = hashComment ? '|#.*$' : '';
+  const re = new RegExp(
+    `(//.*$${commentAlt}|'[^']*'|"[^"]*"|\`[^\`]*\`|\\b\\d+(?:\\.\\d+)?\\b|\\b[A-Za-z_$][\\w$]*\\b)`,
+    'g',
+  );
+  const parts: ReactNode[] = [];
+  let last = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+  while ((match = re.exec(line)) !== null) {
+    if (match.index > last) parts.push(line.slice(last, match.index));
+    const token = match[0];
+    const first = token[0];
+    let cls: string | undefined;
+    if (token.startsWith('//') || token.startsWith('#')) cls = 'tok-com';
+    else if (first === "'" || first === '"' || first === '`') cls = 'tok-str';
+    else if (/^\d/.test(token)) cls = 'tok-num';
+    else if (KEYWORDS.has(token)) cls = 'tok-key';
+    else if (TYPES.has(token)) cls = 'tok-type';
+    parts.push(
+      cls ? (
+        <span key={key++} className={cls}>
+          {token}
+        </span>
+      ) : (
+        token
+      ),
+    );
+    last = re.lastIndex;
+  }
+  if (last < line.length) parts.push(line.slice(last));
+  return parts;
+}
+
+function deriveCards(events: LoomEvent[]): UiCard[] {
+  const cards: UiCard[] = [];
+  let textBuf = '';
+  let thinkBuf = '';
+  let planIndex = -1;
+  const toolIndex = new Map<string, number>();
+  const flushText = (): void => {
+    if (textBuf.length > 0) {
+      cards.push({ key: `txt-${cards.length}`, kind: 'assistant', text: textBuf });
+      textBuf = '';
+    }
+  };
+  const flushThink = (): void => {
+    if (thinkBuf.length > 0) {
+      cards.push({ key: `think-${cards.length}`, kind: 'thinking', text: thinkBuf });
+      thinkBuf = '';
+    }
+  };
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]!;
+    const d = ev.data ?? {};
+    switch (ev.type) {
+      case 'user.message':
+        flushText();
+        flushThink();
+        cards.push({ key: `u-${i}`, kind: 'user', text: String(d.text ?? '') });
+        break;
+      case 'model.thinking':
+        flushText();
+        thinkBuf += String(d.delta ?? '');
+        break;
+      case 'model.delta':
+        flushThink();
+        textBuf += String(d.text ?? '');
+        break;
+      case 'tool.call':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `tc-${i}`,
+          kind: 'tool',
+          callId: String(d.callId ?? ''),
+          tool: String(d.tool ?? ''),
+          risk: String(d.risk ?? ''),
+          input: d.input,
+          title: JSON.stringify(d.input ?? {}).slice(0, 120),
+          text: '运行中…',
+        });
+        toolIndex.set(String(d.callId ?? ''), cards.length - 1);
+        break;
+      case 'tool.result': {
+        const idx = toolIndex.get(String(d.callId ?? ''));
+        if (idx !== undefined) {
+          cards[idx] = {
+            ...cards[idx]!,
+            ok: d.ok === true,
+            text: String(d.summary ?? ''),
+          };
+        } else {
+          cards.push({
+            key: `tr-${i}`,
+            kind: 'tool',
+            ok: d.ok === true,
+            text: String(d.summary ?? ''),
+          });
+        }
+        break;
+      }
+      case 'edit.proposed':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `ed-${i}`,
+          kind: 'edit',
+          callId: String(d.callId ?? ''),
+          file: String(d.file ?? ''),
+          title: `${String(d.beforeHash ?? '').slice(0, 7)} → ${String(d.afterHash ?? '').slice(0, 7)}`,
+          hunks: (d.hunks as DiffHunk[]) ?? [],
+        });
+        break;
+      case 'edit.rejected':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `rej-${i}`,
+          kind: 'undo',
+          text: `已拒绝 ${String(d.file ?? '')} 的一个变更片段并回滚`,
+        });
+        break;
+      case 'critic.review':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `critic-${i}`,
+          kind: 'critic',
+          ok: d.ok === true,
+          title: 'Critic 审阅',
+          text: String(d.summary ?? ''),
+          issues: Array.isArray(d.issues) ? (d.issues as unknown[]).map(String) : [],
+        });
+        break;
+      case 'approval.request':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `ap-${i}`,
+          kind: 'approval',
+          callId: String(d.callId ?? ''),
+          title: String(d.command ?? ''),
+          text: String(d.reason ?? ''),
+        });
+        break;
+      case 'question.request':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `q-${i}`,
+          kind: 'question',
+          callId: String(d.callId ?? ''),
+          title: String(d.question ?? ''),
+          options: Array.isArray(d.options) ? (d.options as unknown[]).map(String) : [],
+        });
+        break;
+      case 'task.replan':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `rp-${i}`,
+          kind: 'replan',
+          title: `重规划 · ${String(d.reason ?? '')}`,
+          text: String(d.detail ?? ''),
+        });
+        break;
+      case 'edit.undone': {
+        const restored = Array.isArray(d.restored) ? (d.restored as string[]) : [];
+        const skipped = Array.isArray(d.skipped) ? (d.skipped as string[]) : [];
+        cards.push({
+          key: `un-${i}`,
+          kind: 'undo',
+          text: `已撤销 · 恢复: ${restored.join(', ') || '无'}${
+            skipped.length > 0 ? ` · 跳过冲突: ${skipped.join(', ')}` : ''
+          }`,
+        });
+        break;
+      }
+      case 'error':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `er-${i}`,
+          kind: 'error',
+          title: String(d.code ?? 'ERROR'),
+          text: String(d.message ?? ''),
+        });
+        break;
+      case 'turn.finished':
+        flushText();
+        flushThink();
+        cards.push({
+          key: `tf-${i}`,
+          kind: 'summary',
+          outcome: String(d.outcome ?? ''),
+          text: `${String(d.usage?.inputTokens ?? 0)} in / ${String(d.usage?.outputTokens ?? 0)} out · ${String(
+            d.durationMs ?? 0,
+          )}ms`,
+        });
+        break;
+      case 'session.state': {
+        const todo = Array.isArray(d.todo) ? (d.todo as TodoItem[]) : [];
+        if (todo.length > 0) {
+          const planCard: UiCard = { key: `plan-${i}`, kind: 'plan', todo };
+          if (planIndex >= 0) cards[planIndex] = planCard;
+          else {
+            cards.push(planCard);
+            planIndex = cards.length - 1;
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  flushText();
+  flushThink();
+  return cards;
+}
+
+function expandTopDirs(nodes: TreeNode[]): Record<string, boolean> {
+  const expanded: Record<string, boolean> = {};
+  for (const node of nodes) if (node.kind === 'dir') expanded[node.path] = true;
+  return expanded;
+}
+
+function FileTreeView({
+  nodes,
+  expanded,
+  onToggle,
+  onOpen,
+  activeFile,
+  changedFiles,
+}: {
+  nodes: TreeNode[];
+  expanded: Record<string, boolean>;
+  onToggle: (path: string) => void;
+  onOpen: (path: string) => void;
+  activeFile: string | null;
+  changedFiles: Record<string, boolean>;
+}) {
+  const renderNodes = (list: TreeNode[], depth: number): ReactNode =>
+    list.map((node) => {
+      const isDir = node.kind === 'dir';
+      const isExpanded = expanded[node.path] === true;
+      const pad: CSSProperties = { paddingLeft: 10 + depth * 13 };
+      return (
+        <div key={node.path}>
+          <button
+            type="button"
+            className={`tree-row ${activeFile === node.path ? 'active' : ''}`}
+            style={pad}
+            onClick={() => (isDir ? onToggle(node.path) : onOpen(node.path))}
+            title={node.path}
+          >
+            {isDir ? (
+              <Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={11} className="tree-chevron" />
+            ) : (
+              <span className="tree-chevron-space" />
+            )}
+            {isDir ? (
+              <Icon
+                name={isExpanded ? 'folderOpen' : 'folder'}
+                size={14}
+                className={`folder-icon ${isExpanded ? 'open' : ''}`}
+              />
+            ) : (
+              <span className={`file-glyph small ${fileClass(node.name)}`}>{fileGlyph(node.name)}</span>
+            )}
+            <span className="tree-name">{node.name}</span>
+            {!isDir && changedFiles[node.path] && <span className="tree-change-dot" title="Agent 已修改" />}
+          </button>
+          {isDir && isExpanded && node.children && node.children.length > 0 && (
+            <div>{renderNodes(node.children, depth + 1)}</div>
+          )}
+        </div>
+      );
+    });
+  return <div className="file-tree">{renderNodes(nodes, 0)}</div>;
+}
+
+function CodeViewer({
+  path,
+  text,
+  activeLine,
+}: {
+  path: string;
+  text: string;
+  activeLine: number | null;
+}) {
+  const ext = extOf(path);
+  const lines = useMemo(() => text.split('\n'), [text]);
+  const maxLines = 1500;
+  const visible = lines.slice(0, maxLines);
+  useEffect(() => {
+    if (activeLine === null) return;
+    const el = document.querySelector('.code-line.active');
+    el?.scrollIntoView({ block: 'center' });
+  }, [path, activeLine, text]);
+  return (
+    <div className="code-view">
+      {visible.map((line, i) => (
+        <div key={i} className={`code-line ${activeLine === i + 1 ? 'active' : ''}`}>
+          <span className="line-no">{i + 1}</span>
+          <span className="line-text">{highlightLine(line, ext)}</span>
+        </div>
+      ))}
+      {lines.length > maxLines && (
+        <div className="code-truncated">文件较长，仅显示前 {maxLines} 行（共 {lines.length} 行）</div>
+      )}
+    </div>
+  );
+}
+
+function TokenRing({
+  used,
+  limit,
+  onClick,
+}: {
+  used: number;
+  limit: number;
+  onClick?: () => void;
+}) {
+  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const r = 7;
+  const c = 2 * Math.PI * r;
+  const dash = c * (pct / 100);
+  return (
+    <button
+      type="button"
+      className={`token-ring ${pct >= 85 ? 'warn' : ''}`}
+      onClick={onClick}
+      title={limit > 0 ? `上下文预算 ${used}/${limit} tokens (${pct}%)，点击查看构成` : '上下文预算'}
+    >
+      <svg width="18" height="18" viewBox="0 0 20 20">
+        <circle cx="10" cy="10" r={r} className="ring-bg" />
+        <circle
+          cx="10"
+          cy="10"
+          r={r}
+          className="ring-fg"
+          strokeDasharray={`${dash} ${c - dash}`}
+          transform="rotate(-90 10 10)"
+        />
+      </svg>
+      <span>{pct}%</span>
+    </button>
+  );
+}
+
+function budgetSectionLabel(key: string): string {
+  const labels: Record<string, string> = {
+    contract: 'S0 系统契约',
+    rules: 'S2 项目规则',
+    memory: '项目记忆',
+    skills: 'S1 可用技能',
+    summary: 'S4 历史摘要',
+    history: 'S4 会话历史',
+    snippets: 'S3 检索片段',
+    references: 'S6 引用内容',
+    todo: 'S6 当前计划',
+    tools: 'S5 工具观察',
+  };
+  return labels[key] ?? key;
+}
+
+function hunkStateKey(callId: string | undefined, file: string | undefined, index: number): string {
+  return `${callId || file || ''}:${index}`;
+}
+
+function InlineDiffView({
+  callId,
+  file,
+  hunks,
+  hunkStates,
+  onKeep,
+  onReject,
+}: {
+  callId: string;
+  file: string;
+  hunks: DiffHunk[];
+  hunkStates: Record<string, 'accepted' | 'rejected'>;
+  onKeep: (callId: string, file: string, index: number) => void;
+  onReject: (callId: string, file: string, index: number, hunk: DiffHunk) => void;
+}) {
+  return (
+    <div className="inline-diff-view">
+      {hunks.map((hunk, hi) => {
+        const state = hunkStates[hunkStateKey(callId, file, hi)];
+        return (
+          <div key={hi} className={`inline-hunk ${state ?? ''}`}>
+            <div className="diff-line context hunk-head">
+              <span>
+                @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
+              </span>
+              <span className="hunk-actions">
+                {state === 'rejected' ? (
+                  <span className="accepted-tag rejected-tag">已拒绝</span>
+                ) : state === 'accepted' ? (
+                  <span className="accepted-tag">已保留</span>
+                ) : (
+                  <>
+                    <button type="button" className="ghost-sm" onClick={() => onKeep(callId, file, hi)}>
+                      保留
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-sm danger-text"
+                      onClick={() => onReject(callId, file, hi, hunk)}
+                    >
+                      拒绝
+                    </button>
+                  </>
+                )}
+              </span>
+            </div>
+            {hunk.lines.map((line, li) => (
+              <div key={li} className={`diff-line ${line.kind}`}>
+                <span className="diff-sign">{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}</span>
+                <span>{line.text || '\u00a0'}</span>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function QuestionCardView({
+  card,
+  answer,
+  onAnswer,
+}: {
+  card: UiCard;
+  answer?: string;
+  onAnswer: (callId: string, answer: string) => void;
+}) {
+  const [draft, setDraft] = useState('');
+  const answered = answer !== undefined;
+  const submit = (): void => {
+    const value = draft.trim();
+    if (value.length === 0 || answered || !card.callId) return;
+    onAnswer(card.callId, value);
+    setDraft('');
+  };
+  return (
+    <div className={`approval-card question-card ${answered ? 'done' : ''}`}>
+      <div className="approval-head">
+        <span className="approval-icon">
+          <Icon name="alert" size={13} />
+        </span>
+        <span className="approval-title">需要你的选择</span>
+        {answered && <span className="done-chip">已回答</span>}
+      </div>
+      <div className="question-text">{card.title}</div>
+      {(card.options ?? []).length > 0 && (
+        <div className="question-options">
+          {(card.options ?? []).map((option) => (
+            <button
+              key={option}
+              type="button"
+              className="btn-ghost sm"
+              disabled={answered || !card.callId}
+              onClick={() => {
+                if (!answered && card.callId) onAnswer(card.callId, option);
+              }}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      )}
+      {answered ? (
+        <div className="question-answer">
+          <Icon name="check" size={11} />
+          已回答：{answer}
+        </div>
+      ) : (
+        <div className="question-input-row">
+          <input
+            className="question-input"
+            value={draft}
+            placeholder="或输入自定义回答…"
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                submit();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn-primary sm"
+            disabled={draft.trim().length === 0 || !card.callId}
+            onClick={submit}
+          >
+            提交回答
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PlanCardView({ items }: { items: TodoItem[] }) {
+  const done = items.filter((item) => item.status === 'done').length;
+  return (
+    <div className="plan-card">
+      <div className="plan-head">
+        <span className="plan-title">
+          <Icon name="list" size={13} />
+          任务计划
+        </span>
+        <span className="plan-progress">
+          {done}/{items.length}
+        </span>
+      </div>
+      <div className="plan-bar">
+        <div style={{ width: `${items.length > 0 ? (done / items.length) * 100 : 0}%` }} />
+      </div>
+      <div className="plan-items">
+        {items.map((item) => (
+          <div key={item.id} className={`plan-item ${item.status}`}>
+            <span className="plan-check">
+              {item.status === 'done' ? (
+                <Icon name="check" size={10} />
+              ) : item.status === 'in_progress' ? (
+                <span className="pulse-dot" />
+              ) : null}
+            </span>
+            <span>{item.text}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** 思考节点：流式时自动展开并逐字揭示内容，完成后可手动折叠/展开。 */
+function ThinkingNode({ text, live }: { text: string; live: boolean }) {
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const [shown, setShown] = useState(() => (live ? 0 : text.length));
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const textLengthRef = useRef(text.length);
+  const liveRef = useRef(live);
+  textLengthRef.current = text.length;
+  liveRef.current = live;
+  // 与参考图一致：思考进行中自动展开，结束后自动收起为“思考 >”；用户手动操作后保持其选择。
+  const open = userOpen ?? live;
+  const complete = shown >= text.length;
+
+  // 定时器不随 text.length 重建，避免高频 delta 反复重置导致始终不推进。
+  useEffect(() => {
+    if (complete) return;
+    const timer = window.setInterval(() => {
+      const target = textLengthRef.current;
+      setShown((prev) => {
+        if (prev >= target) return prev;
+        const remaining = target - prev;
+        if (!liveRef.current) {
+          return Math.min(target, prev + Math.max(12, Math.ceil(remaining / 4)));
+        }
+        const step = remaining > 240 ? Math.ceil(remaining / 16) + 2 : remaining > 60 ? 5 : 2;
+        return Math.min(target, prev + step);
+      });
+    }, 32);
+    return () => window.clearInterval(timer);
+  }, [complete]);
+
+  // 思考结束后自动收起（用户手动操作过则尊重用户选择）由 open 推导；滚动跟随最新内容。
+  useEffect(() => {
+    if (!open) return;
+    const el = bodyRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [open, shown]);
+
+  return (
+    <div className={`thinking-node ${live ? 'is-live' : ''} ${open ? 'is-open' : ''}`}>
+      <button
+        type="button"
+        className="thinking-node-summary"
+        aria-expanded={open}
+        onClick={() => setUserOpen(!open)}
+      >
+        <span className="thinking-node-icon">
+          {live ? <span className="thinking-spinner" aria-hidden="true" /> : <span className="thinking-dot" aria-hidden="true" />}
+        </span>
+        <span className="thinking-node-title">{live ? '正在思考' : '思考'}</span>
+        {text.length > 0 && <span className="thinking-node-meta">{text.length} 字</span>}
+        <Icon name="chevronRight" size={12} className="thinking-node-chevron" />
+      </button>
+      {open && (
+        <div className="thinking-node-card">
+          <div className="thinking-node-body" ref={bodyRef}>
+            <MarkdownContent text={text.slice(0, shown)} className="md-thinking" />
+            {live && <span className="thinking-cursor" aria-hidden="true" />}
+          </div>
+          <button
+            type="button"
+            className="thinking-node-collapse"
+            onClick={() => setUserOpen(false)}
+            title="收起思考"
+            aria-label="收起思考"
+          >
+            <Icon name="chevronDown" size={13} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  const [info, setInfo] = useState<StateResponse | null>(null);
+  const [events, setEvents] = useState<LoomEvent[]>([]);
+  const [ready, setReady] = useState(false);
+  const [prompt, setPrompt] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [answered, setAnswered] = useState<Record<string, boolean>>({});
+  const [questionAnswers, setQuestionAnswers] = useState<Record<string, string>>({});
+  const [acceptedEdits, setAcceptedEdits] = useState<Record<string, boolean>>({});
+  const [hunkStates, setHunkStates] = useState<Record<string, 'accepted' | 'rejected'>>({});
+  const [pendingReviewFiles, setPendingReviewFiles] = useState<Record<string, boolean>>({});
+  const [showInlineDiff, setShowInlineDiff] = useState(false);
+  const [showBudgetDetails, setShowBudgetDetails] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [governanceOpen, setGovernanceOpen] = useState(false);
+  const [uiPrefs, setUiPrefs] = useState<UiPrefs>(() => loadUiPrefs());
+  const tr = useMemo(() => createTranslator(uiPrefs.locale), [uiPrefs.locale]);
+
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('explorer');
+  const [agentOpen, setAgentOpen] = useState(true);
+  const [bottomOpen, setBottomOpen] = useState(false);
+  const [bottomTab, setBottomTab] = useState<BottomTab>('terminal');
+  const [agentMode, setAgentMode] = useState<AgentMode>('Agent');
+
+  const [tree, setTree] = useState<TreeNode[]>([]);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [changedFiles, setChangedFiles] = useState<Record<string, boolean>>({});
+  const [openTabs, setOpenTabs] = useState<string[]>([]);
+  const [activeFile, setActiveFile] = useState<string | null>(null);
+  const [files, setFiles] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [editingFile, setEditingFile] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [activeLine, setActiveLine] = useState<number | null>(null);
+
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [switchingSession, setSwitchingSession] = useState(false);
+
+  const [gitStatus, setGitStatus] = useState<GitStatusResponse | null>(null);
+  const [gitLoading, setGitLoading] = useState(false);
+  const [gitDiff, setGitDiff] = useState<{
+    path: string;
+    staged: boolean;
+    loading: boolean;
+    error?: string;
+    data?: GitDiffResponse;
+  } | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searching, setSearching] = useState(false);
+
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const eventsRef = useRef<LoomEvent[]>([]);
+  const filesRef = useRef<Record<string, string>>({});
+  const draftsRef = useRef<Record<string, string>>({});
+  const activeFileRef = useRef<string | null>(null);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
+  const gitStatusReqRef = useRef(0);
+  const gitDiffReqRef = useRef(0);
+  const sessionsReqRef = useRef(0);
+  eventsRef.current = events;
+  filesRef.current = files;
+  draftsRef.current = drafts;
+  activeFileRef.current = activeFile;
+
+  const fetchFileText = useCallback(async (rel: string): Promise<string | null> => {
+    try {
+      const res = await fetch(api(`/api/file?path=${encodeURIComponent(rel)}`));
+      const data = (await res.json()) as { path?: string; text?: string; error?: string };
+      if (!res.ok) {
+        setNotice(data.error ?? '读取文件失败');
+        return null;
+      }
+      return typeof data.text === 'string' ? data.text : null;
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }, []);
+
+  const refreshTree = useCallback(async () => {
+    setTreeLoading(true);
+    try {
+      const res = await fetch(api('/api/tree'));
+      const data = (await res.json()) as { nodes?: TreeNode[]; error?: string };
+      if (!res.ok) {
+        setNotice(data.error ?? '读取工作区失败');
+        return;
+      }
+      const nodes = data.nodes ?? [];
+      setTree(nodes);
+      setExpandedDirs((prev) => (Object.keys(prev).length > 0 ? prev : expandTopDirs(nodes)));
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTreeLoading(false);
+    }
+  }, []);
+
+  const refreshState = useCallback(async () => {
+    try {
+      const res = await fetch(api('/api/state'));
+      if (!res.ok) return;
+      const data = (await res.json()) as StateResponse;
+      setInfo(data);
+      setBusy(data.busy);
+    } catch {
+      // 忽略刷新失败，由 notice 与连接点提示。
+    }
+  }, []);
+
+  const refreshGit = useCallback(async () => {
+    const reqId = ++gitStatusReqRef.current;
+    setGitLoading(true);
+    try {
+      const res = await fetch(api('/api/git/status'));
+      const data = (await res.json().catch(() => ({}))) as Partial<GitStatusResponse> & { error?: string };
+      if (reqId !== gitStatusReqRef.current) return;
+      if (!res.ok) {
+        setGitStatus({
+          available: false,
+          branch: null,
+          files: [],
+          error: data.error ?? '读取 Git 状态失败',
+        });
+        return;
+      }
+      setGitStatus({
+        available: data.available === true,
+        branch: typeof data.branch === 'string' ? data.branch : null,
+        files: Array.isArray(data.files) ? data.files : [],
+        ...(data.error ? { error: data.error } : {}),
+      });
+    } catch (err) {
+      if (reqId !== gitStatusReqRef.current) return;
+      setGitStatus({
+        available: false,
+        branch: null,
+        files: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (reqId === gitStatusReqRef.current) setGitLoading(false);
+    }
+  }, []);
+
+  const openGitDiff = useCallback(async (file: GitFileChange, forceStaged?: boolean) => {
+    const useStaged = forceStaged === true || (file.staged && !file.unstaged);
+    const reqId = ++gitDiffReqRef.current;
+    setGitDiff({ path: file.path, staged: useStaged, loading: true });
+    try {
+      const res = await fetch(
+        api(`/api/git/diff?path=${encodeURIComponent(file.path)}${useStaged ? '&staged=1' : ''}`),
+      );
+      const data = (await res.json().catch(() => ({}))) as Partial<GitDiffResponse> & { error?: string };
+      if (reqId !== gitDiffReqRef.current) return;
+      if (!res.ok) {
+        setGitDiff({ path: file.path, staged: useStaged, loading: false, error: data.error ?? '读取差异失败' });
+        return;
+      }
+      setGitDiff({
+        path: file.path,
+        staged: useStaged,
+        loading: false,
+        data: {
+          path: typeof data.path === 'string' ? data.path : file.path,
+          diff: typeof data.diff === 'string' ? data.diff : '',
+          binary: data.binary === true,
+          truncated: data.truncated === true,
+        },
+      });
+    } catch (err) {
+      if (reqId !== gitDiffReqRef.current) return;
+      setGitDiff({
+        path: file.path,
+        staged: useStaged,
+        loading: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !sidebarOpen || sidebarTab !== 'git') return;
+    void refreshGit();
+  }, [ready, sidebarOpen, sidebarTab, refreshGit]);
+
+  const refreshSessions = useCallback(async () => {
+    const reqId = ++sessionsReqRef.current;
+    setSessionsLoading(true);
+    try {
+      const res = await fetch(api('/api/sessions'));
+      const data = (await res.json().catch(() => ({}))) as Partial<SessionsResponse> & { error?: string };
+      if (reqId !== sessionsReqRef.current) return;
+      if (!res.ok) {
+        setNotice(data.error ?? '读取会话历史失败');
+        return;
+      }
+      setSessions(Array.isArray(data.sessions) ? data.sessions : []);
+    } catch (err) {
+      if (reqId !== sessionsReqRef.current) return;
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === sessionsReqRef.current) setSessionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !sidebarOpen || sidebarTab !== 'sessions') return;
+    void refreshSessions();
+  }, [ready, sidebarOpen, sidebarTab, refreshSessions]);
+
+  const applySessionState = useCallback((state: StateResponse) => {
+    setInfo(state);
+    setEvents(state.events ?? []);
+    setBusy(state.busy);
+    setAnswered({});
+    setQuestionAnswers({});
+    setAcceptedEdits({});
+    setHunkStates({});
+    setPendingReviewFiles({});
+    setShowInlineDiff(false);
+    setChangedFiles({});
+    setGitDiff(null);
+    setNotice(null);
+    setPrompt('');
+  }, []);
+
+  const createSession = useCallback(async () => {
+    if (switchingSession) return;
+    setSwitchingSession(true);
+    setNotice(null);
+    try {
+      const res = await fetch(api('/api/sessions'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        state?: StateResponse;
+        error?: string;
+      };
+      if (!res.ok || !data.state) {
+        setNotice(data.error ?? '新建会话失败');
+        return;
+      }
+      applySessionState(data.state);
+      await refreshSessions();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingSession(false);
+    }
+  }, [switchingSession, applySessionState, refreshSessions]);
+
+  const switchSession = useCallback(
+    async (id: string) => {
+      if (id.length === 0 || switchingSession) return;
+      setSwitchingSession(true);
+      setNotice(null);
+      try {
+        const res = await fetch(api('/api/sessions/switch'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          state?: StateResponse;
+          error?: string;
+        };
+        if (!res.ok || !data.state) {
+          setNotice(data.error ?? '切换会话失败');
+          return;
+        }
+        applySessionState(data.state);
+        await refreshSessions();
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSwitchingSession(false);
+      }
+    },
+    [switchingSession, applySessionState, refreshSessions],
+  );
+
+  const renameSession = useCallback(
+    async (session: SessionSummary) => {
+      if (switchingSession) return;
+      const next = window.prompt('重命名会话', session.title);
+      if (next === null) return;
+      const title = next.trim();
+      if (title.length === 0) {
+        setNotice('会话标题不能为空');
+        return;
+      }
+      try {
+        const res = await fetch(api('/api/sessions/rename'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: session.id, title }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          session?: SessionSummary;
+          error?: string;
+        };
+        if (!res.ok || !data.session) {
+          setNotice(data.error ?? '重命名会话失败');
+          return;
+        }
+        const updated = data.session;
+        setSessions((prev) =>
+          prev
+            .map((item) => (item.id === session.id ? { ...item, ...updated } : item))
+            .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
+        );
+        setInfo((prev) => (prev && prev.sessionId === session.id ? { ...prev, sessionTitle: updated.title } : prev));
+        setNotice(null);
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [switchingSession],
+  );
+
+  const deleteSession = useCallback(
+    async (session: SessionSummary) => {
+      if (switchingSession) return;
+      if (!window.confirm(`删除会话「${session.title}」及其历史记录？`)) return;
+      setSwitchingSession(true);
+      setNotice(null);
+      try {
+        const res = await fetch(api('/api/sessions/delete'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: session.id }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          sessions?: SessionSummary[];
+          error?: string;
+        };
+        if (!res.ok) {
+          setNotice(data.error ?? '删除会话失败');
+          return;
+        }
+        if (Array.isArray(data.sessions)) setSessions(data.sessions);
+        else await refreshSessions();
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSwitchingSession(false);
+      }
+    },
+    [switchingSession, refreshSessions],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    const maxAttempts = isTauri ? 40 : 3;
+    const connect = async (attempt: number): Promise<void> => {
+      try {
+        const res = await fetch(api('/api/state'));
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as StateResponse;
+        if (cancelled) return;
+        setInfo(data);
+        setEvents(data.events ?? []);
+        setBusy(data.busy);
+        setReady(true);
+        setNotice(null);
+        void refreshTree();
+      } catch (err) {
+        if (cancelled) return;
+        if (attempt < maxAttempts) {
+          if (attempt === 0 && isTauri) setNotice('正在启动本地桥接服务…');
+          timer = window.setTimeout(() => void connect(attempt + 1), 500);
+        } else {
+          const reason = err instanceof Error ? err.message : String(err);
+          setNotice(
+            isTauri
+              ? `无法连接本地桥接服务: ${reason}（安装版需设置 LOOM_PROJECT_ROOT 指向 Loom 项目目录并安装 Node 依赖）`
+              : `无法连接本地桥接服务: ${reason}`,
+          );
+        }
+      }
+    };
+    void connect(0);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [refreshTree]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const last = eventsRef.current.at(-1);
+    const since = last?.seq ?? 0;
+    const source = new EventSource(api(`/api/events?sinceSeq=${since}`));
+    source.onmessage = (message) => {
+      try {
+        const ev = JSON.parse(message.data) as LoomEvent;
+        setEvents((prev) => [...prev, ev]);
+        const d = ev.data ?? {};
+        if (ev.type === 'session.state') {
+          setInfo((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  state: String(d.state ?? prev.state),
+                  todo: (d.todo as StateResponse['todo']) ?? prev.todo,
+                }
+              : prev,
+          );
+        }
+        if (ev.type === 'turn.finished') {
+          setBusy(false);
+          void refreshState();
+          void refreshSessions();
+        }
+        if (ev.type === 'edit.proposed') {
+          const file = String(d.file ?? '');
+          if (file) {
+            setChangedFiles((prev) => ({ ...prev, [file]: true }));
+            setPendingReviewFiles((prev) => ({ ...prev, [file]: true }));
+            void refreshTree();
+            void refreshGit();
+            if (filesRef.current[file] !== undefined) {
+              void fetchFileText(file).then((text) => {
+                if (text !== null) setFiles((prev) => ({ ...prev, [file]: text }));
+              });
+            }
+          }
+        }
+        if (ev.type === 'provider.status') {
+          setInfo((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  providerStatus: {
+                    provider: String(d.provider ?? prev.provider),
+                    degraded: d.degraded === true,
+                    offline: d.offline === true,
+                    message: String(d.message ?? ''),
+                  },
+                }
+              : prev,
+          );
+        }
+        if (ev.type === 'edit.rejected') {
+          const file = String(d.file ?? '');
+          void refreshTree();
+          void refreshGit();
+          if (file && filesRef.current[file] !== undefined) {
+            void fetchFileText(file).then((text) => {
+              if (text !== null) setFiles((prev) => ({ ...prev, [file]: text }));
+            });
+          }
+        }
+        if (ev.type === 'edit.undone') {
+          const restored = Array.isArray(d.restored) ? (d.restored as string[]) : [];
+          const skipped = Array.isArray(d.skipped) ? (d.skipped as string[]) : [];
+          void refreshTree();
+          void refreshGit();
+          if (d.mode === 'all' && skipped.length === 0) {
+            setChangedFiles({});
+            setPendingReviewFiles({});
+          } else {
+            setChangedFiles((prev) => {
+              const next = { ...prev };
+              for (const f of restored) delete next[f];
+              return next;
+            });
+            setPendingReviewFiles((prev) => {
+              const next = { ...prev };
+              for (const f of restored) delete next[f];
+              return next;
+            });
+          }
+          for (const file of restored) {
+            if (filesRef.current[file] !== undefined) {
+              void fetchFileText(file).then((text) => {
+                if (text !== null) setFiles((prev) => ({ ...prev, [file]: text }));
+              });
+            }
+          }
+        }
+      } catch {
+        // 忽略无法解析的心跳/注释帧。
+      }
+    };
+    return () => source.close();
+  }, [ready, info?.sessionId, refreshState, refreshTree, refreshGit, refreshSessions, fetchFileText]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [events.length]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      const mod = event.ctrlKey || event.metaKey;
+      if (!mod) return;
+      const key = event.key.toLowerCase();
+      if (key === 'k') {
+        event.preventDefault();
+        setSidebarOpen(true);
+        setSidebarTab('search');
+        requestAnimationFrame(() => searchInputRef.current?.focus());
+      } else if (key === 'b') {
+        event.preventDefault();
+        setSidebarOpen((prev) => !prev);
+      } else if (key === 'j') {
+        event.preventDefault();
+        setBottomOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const cards = useMemo(() => deriveCards(events), [events]);
+  const promptRefs = useMemo(() => parsePromptRefs(prompt), [prompt]);
+  const reviewLocked = useMemo(() => Object.keys(pendingReviewFiles).length > 0, [pendingReviewFiles]);
+  const displayState = reviewLocked
+    ? 'review'
+    : info?.state && info.state !== 'idle'
+      ? info.state
+      : busy
+        ? 'thinking'
+        : info?.state ?? 'idle';
+  const stateKey = `state.${displayState}`;
+  const translatedState = tr(stateKey);
+  const displayStateText = translatedState === stateKey ? stateLabel(displayState) : translatedState;
+  const canSend = prompt.trim().length > 0 && !reviewLocked;
+  const inlineEdit = useMemo(() => {
+    let found: { callId: string; file: string; hunks: DiffHunk[] } | null = null;
+    for (const ev of events) {
+      const d = ev.data ?? {};
+      if (ev.type === 'edit.proposed' && typeof d.file === 'string' && d.file === activeFile) {
+        found = {
+          callId: String(d.callId ?? ''),
+          file: d.file,
+          hunks: Array.isArray(d.hunks) ? (d.hunks as DiffHunk[]) : [],
+        };
+      } else if (ev.type === 'edit.undone') {
+        const restored = Array.isArray(d.restored) ? (d.restored as string[]) : [];
+        if (activeFile && (d.mode === 'all' || restored.includes(activeFile))) found = null;
+      } else if (ev.type === 'edit.rejected' && d.file === activeFile) {
+        found = null;
+      }
+    }
+    return found;
+  }, [events, activeFile]);
+
+  const budget = useMemo(() => {
+    const empty: { used: number; limit: number; breakdown: Record<string, number> } = {
+      used: 0,
+      limit: 0,
+      breakdown: {},
+    };
+    const extractBreakdown = (raw: unknown): Record<string, number> => {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
+      const out: Record<string, number> = {};
+      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
+      }
+      return out;
+    };
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]!;
+      if (ev.type === 'budget.update') {
+        return {
+          used: Number(ev.data.used ?? 0),
+          limit: Number(ev.data.limit ?? 0),
+          breakdown: extractBreakdown(ev.data.breakdown),
+        };
+      }
+      if (ev.type === 'session.state' && ev.data.budget && typeof ev.data.budget === 'object') {
+        const b = ev.data.budget as { used?: number; limit?: number; breakdown?: unknown };
+        if (typeof b.limit === 'number' && b.limit > 0) {
+          return {
+            used: Number(b.used ?? 0),
+            limit: b.limit,
+            breakdown: extractBreakdown(b.breakdown),
+          };
+        }
+      }
+    }
+    return empty;
+  }, [events]);
+
+  const problems = useMemo(() => {
+    const list: Array<{ key: string; title: string; detail: string }> = [];
+    events.forEach((ev, index) => {
+      const d = ev.data ?? {};
+      if (ev.type === 'error') {
+        list.push({ key: `err-${index}`, title: String(d.code ?? 'ERROR'), detail: String(d.message ?? '') });
+      } else if (ev.type === 'tool.result' && d.ok === false) {
+        list.push({ key: `tool-${index}`, title: '工具执行失败', detail: String(d.summary ?? '') });
+      }
+    });
+    return list;
+  }, [events]);
+
+  const send = useCallback(async () => {
+    const text = prompt.trim();
+    if (text.length === 0 || busy) return;
+    if (reviewLocked) {
+      setNotice(tr('review.locked'));
+      return;
+    }
+    setPrompt('');
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch(api('/api/task'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: text }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setNotice(data.error ?? '请求失败');
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+      void refreshState();
+      void refreshTree();
+      void refreshSessions();
+    }
+  }, [prompt, busy, reviewLocked, tr, refreshState, refreshTree, refreshSessions]);
+
+  const post = useCallback(async (url: string, body?: unknown): Promise<unknown> => {
+    try {
+      const res = await fetch(api(url), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setNotice(data.error ?? '请求失败');
+        return null;
+      }
+      return data;
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }, []);
+
+  const answerApproval = useCallback(
+    async (callId: string, approved: boolean, remember: boolean) => {
+      setAnswered((prev) => ({ ...prev, [callId]: true }));
+      await post('/api/approval', { callId, approved, remember });
+    },
+    [post],
+  );
+
+  const keepHunk = useCallback((callId: string, file: string, index: number) => {
+    setHunkStates((prev) => ({ ...prev, [hunkStateKey(callId, file, index)]: 'accepted' }));
+  }, []);
+
+  const acceptAllChanges = useCallback(() => {
+    const editKeys = cards.filter((card) => card.kind === 'edit').map((card) => card.key);
+    if (editKeys.length > 0) {
+      setAcceptedEdits((prev) => {
+        const next = { ...prev };
+        for (const editKey of editKeys) next[editKey] = true;
+        return next;
+      });
+    }
+    setPendingReviewFiles({});
+  }, [cards]);
+
+  const rejectHunk = useCallback(
+    async (callId: string, file: string, index: number, hunk: DiffHunk) => {
+      const result = await post('/api/edit/reject', { path: file, hunk });
+      if (result === null) return;
+      setHunkStates((prev) => ({ ...prev, [hunkStateKey(callId, file, index)]: 'rejected' }));
+    },
+    [post],
+  );
+
+  const retryProvider = useCallback(async () => {
+    const data = await post('/api/provider/retry');
+    if (data && typeof data === 'object') {
+      const status = (data as { providerStatus?: StateResponse['providerStatus'] }).providerStatus;
+      if (status) setInfo((prev) => (prev ? { ...prev, providerStatus: status } : prev));
+    }
+    await refreshState();
+  }, [post, refreshState]);
+
+  const answerQuestion = useCallback(
+    async (callId: string, answer: string) => {
+      setQuestionAnswers((prev) => ({ ...prev, [callId]: answer }));
+      await post('/api/question', { callId, answer });
+    },
+    [post],
+  );
+
+
+  const undo = useCallback(
+    async (all: boolean) => {
+      await post(all ? '/api/undo-all' : '/api/undo');
+    },
+    [post],
+  );
+
+  const resume = useCallback(async () => {
+    setBusy(true);
+    await post('/api/resume');
+    setBusy(false);
+    void refreshState();
+    void refreshTree();
+  }, [post, refreshState, refreshTree]);
+
+  const stop = useCallback(async () => {
+    await post('/api/stop');
+  }, [post]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      const mod = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (mod && event.shiftKey && key === 'n') {
+        event.preventDefault();
+        if (!busy && !switchingSession) void createSession();
+        return;
+      }
+      if (mod && event.shiftKey && event.key === 'Enter') {
+        event.preventDefault();
+        acceptAllChanges();
+        return;
+      }
+      if (mod && key === 'l') {
+        event.preventDefault();
+        if (!agentOpen) setAgentOpen(true);
+        requestAnimationFrame(() => composerRef.current?.focus());
+        return;
+      }
+      if (event.key === 'Escape' && busy) {
+        event.preventDefault();
+        void stop();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, switchingSession, createSession, acceptAllChanges, agentOpen, stop]);
+
+  const runSearch = useCallback(async (override?: string) => {
+    const q = (override ?? searchQuery).trim();
+    if (q.length === 0) return;
+    setSearching(true);
+    setNotice(null);
+    try {
+      const res = await fetch(api(`/api/search?q=${encodeURIComponent(q)}&limit=10`));
+      const data = (await res.json()) as {
+        results?: SearchResult[];
+        search?: StateResponse['search'];
+        error?: string;
+      };
+      if (!res.ok) {
+        setNotice(data.error ?? '检索失败');
+        return;
+      }
+      setSearchResults(data.results ?? []);
+      if (data.search) setInfo((prev) => (prev ? { ...prev, search: data.search! } : prev));
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSearching(false);
+    }
+  }, [searchQuery]);
+
+  const openFile = useCallback(
+    async (rel: string, line?: number) => {
+      if (rel.length === 0) return;
+      let text = filesRef.current[rel];
+      if (text === undefined) {
+        const fetched = await fetchFileText(rel);
+        if (fetched === null) return;
+        text = fetched;
+        setFiles((prev) => ({ ...prev, [rel]: fetched }));
+      }
+      setOpenTabs((prev) => (prev.includes(rel) ? prev : [...prev, rel]));
+      if (rel !== activeFileRef.current || line !== undefined) setEditingFile(null);
+      gitDiffReqRef.current += 1;
+      setGitDiff(null);
+      setActiveFile(rel);
+      setActiveLine(line ?? null);
+    },
+    [fetchFileText],
+  );
+
+  const clearDraft = useCallback((rel: string) => {
+    if (draftsRef.current[rel] === undefined) return;
+    const next = { ...draftsRef.current };
+    delete next[rel];
+    draftsRef.current = next;
+    setDrafts(next);
+  }, []);
+
+  const closeTab = useCallback((rel: string) => {
+    const draft = draftsRef.current[rel];
+    const dirty = draft !== undefined && draft !== filesRef.current[rel];
+    if (dirty && !window.confirm(`放弃对 ${rel} 的未保存修改？`)) return;
+    clearDraft(rel);
+    setEditingFile((prev) => (prev === rel ? null : prev));
+    setOpenTabs((prev) => {
+      const idx = prev.indexOf(rel);
+      const next = prev.filter((p) => p !== rel);
+      if (activeFileRef.current === rel) {
+        const nextActive = next[Math.min(idx, next.length - 1)] ?? null;
+        setActiveFile(nextActive);
+        setActiveLine(null);
+      }
+      return next;
+    });
+  }, [clearDraft]);
+
+  const startEdit = useCallback((rel: string) => {
+    const current = filesRef.current[rel];
+    if (current === undefined) return;
+    if (draftsRef.current[rel] === undefined) {
+      const next = { ...draftsRef.current, [rel]: current };
+      draftsRef.current = next;
+      setDrafts(next);
+    }
+    setEditingFile(rel);
+    setActiveLine(null);
+  }, []);
+
+  const cancelEdit = useCallback((rel: string) => {
+    const draft = draftsRef.current[rel];
+    const dirty = draft !== undefined && draft !== filesRef.current[rel];
+    if (dirty && !window.confirm(`放弃对 ${rel} 的未保存修改？`)) return;
+    clearDraft(rel);
+    setEditingFile((prev) => (prev === rel ? null : prev));
+  }, [clearDraft]);
+
+  const updateDraft = useCallback((rel: string, value: string) => {
+    const next = { ...draftsRef.current, [rel]: value };
+    draftsRef.current = next;
+    setDrafts(next);
+  }, []);
+
+  const saveFile = useCallback(async (rel: string) => {
+    const text = draftsRef.current[rel];
+    if (text === undefined || saving) return;
+    const normalized = text.replace(/\r\n/g, '\n');
+    if (filesRef.current[rel] === normalized) {
+      clearDraft(rel);
+      setEditingFile((prev) => (prev === rel ? null : prev));
+      return;
+    }
+    setSaving(true);
+    setNotice(null);
+    try {
+      const res = await fetch(api('/api/save'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: rel, text }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setNotice(data.error ?? '保存失败');
+        return;
+      }
+      setFiles((prev) => ({ ...prev, [rel]: normalized }));
+      // 保存期间若又产生编辑，保留草稿并停留在编辑态，避免丢失新输入。
+      const latest = draftsRef.current[rel];
+      if (latest === undefined || latest.replace(/\r\n/g, '\n') === normalized) {
+        clearDraft(rel);
+        setEditingFile((prev) => (prev === rel ? null : prev));
+      }
+      void refreshTree();
+      void refreshGit();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }, [saving, refreshTree, refreshGit, clearDraft]);
+
+  useEffect(() => {
+    if (!editingFile) return;
+    requestAnimationFrame(() => {
+      if (editorRef.current) {
+        editorRef.current.scrollTop = 0;
+        editorRef.current.focus();
+      }
+      if (gutterRef.current) gutterRef.current.scrollTop = 0;
+    });
+  }, [editingFile]);
+
+  const onEditorKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+      if (!activeFile) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        if (!saving) void saveFile(activeFile);
+        return;
+      }
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        const el = event.currentTarget;
+        const start = el.selectionStart;
+        const end = el.selectionEnd;
+        const next = `${el.value.slice(0, start)}  ${el.value.slice(end)}`;
+        updateDraft(activeFile, next);
+        requestAnimationFrame(() => {
+          el.selectionStart = start + 2;
+          el.selectionEnd = start + 2;
+        });
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cancelEdit(activeFile);
+      }
+    },
+    [activeFile, saving, saveFile, updateDraft, cancelEdit],
+  );
+
+  const toggleDir = useCallback((path: string) => {
+    setExpandedDirs((prev) => ({ ...prev, [path]: !prev[path] }));
+  }, []);
+
+  const focusSearch = useCallback(() => {
+    setSidebarOpen(true);
+    setSidebarTab('search');
+    requestAnimationFrame(() => searchInputRef.current?.focus());
+  }, []);
+
+  const selectSidebar = useCallback((tab: SidebarTab) => {
+    if (sidebarOpen && sidebarTab === tab) {
+      setSidebarOpen(false);
+      return;
+    }
+    setSidebarOpen(true);
+    setSidebarTab(tab);
+    if (tab === 'search') requestAnimationFrame(() => searchInputRef.current?.focus());
+  }, [sidebarOpen, sidebarTab]);
+
+  const changedList = Object.keys(changedFiles);
+  const activeSessionId = info?.sessionId ?? null;
+  const gitCount = gitStatus?.files.length ?? 0;
+  const gitStagedFiles = (gitStatus?.files ?? []).filter((file) => file.staged);
+  const gitUnstagedFiles = (gitStatus?.files ?? []).filter((file) => file.unstaged);
+  const gitDiffRows = useMemo(
+    () => (gitDiff?.data ? parseDiffRows(gitDiff.data.diff) : []),
+    [gitDiff],
+  );
+  const workspaceName =
+    info?.workspaceName ??
+    (info?.workspaceRoot ? info.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() : 'loom');
+  const isEditing = activeFile !== null && editingFile === activeFile;
+  const draftValue = activeFile ? (drafts[activeFile] ?? files[activeFile] ?? '') : '';
+  const activeDirty =
+    activeFile !== null && drafts[activeFile] !== undefined && drafts[activeFile] !== files[activeFile];
+  const draftLineCount = isEditing ? draftValue.split('\n').length : 0;
+
+  const renderCard = (card: UiCard, cardIndex: number) => {
+    if (card.kind === 'plan') {
+      return <PlanCardView key={card.key} items={card.todo ?? []} />;
+    }
+    if (card.kind === 'edit') {
+      const hunks = card.hunks ?? [];
+      let adds = 0;
+      let dels = 0;
+      for (const hunk of hunks) {
+        for (const line of hunk.lines) {
+          if (line.kind === 'add') adds++;
+          else if (line.kind === 'del') dels++;
+        }
+      }
+      const accepted = acceptedEdits[card.key] === true;
+      return (
+        <div key={card.key} className="edit-card">
+          <div className="edit-head">
+            <span className="edit-icon">
+              <Icon name="diff" size={13} />
+            </span>
+            <div className="edit-title">
+              <span className="edit-file">{card.file}</span>
+              <span className="edit-hash">{card.title}</span>
+            </div>
+            <span className="edit-stats">
+              {adds > 0 && <span className="add-count">+{adds}</span>}
+              {dels > 0 && <span className="del-count">-{dels}</span>}
+            </span>
+          </div>
+          <div className="diff-view">
+            {hunks.map((hunk, hi) => {
+              const state = hunkStates[hunkStateKey(card.callId, card.file, hi)];
+              return (
+                <div key={hi} className={`inline-hunk ${state ?? ''}`}>
+                  <div className="diff-line context hunk-head">
+                    <span>
+                      @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
+                    </span>
+                    <span className="hunk-actions">
+                      {state === 'rejected' ? (
+                        <span className="accepted-tag rejected-tag">已拒绝</span>
+                      ) : state === 'accepted' ? (
+                        <span className="accepted-tag">已保留</span>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="ghost-sm"
+                            onClick={() => keepHunk(card.callId ?? '', card.file ?? '', hi)}
+                          >
+                            保留
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost-sm danger-text"
+                            onClick={() =>
+                              void rejectHunk(card.callId ?? '', card.file ?? '', hi, hunk)
+                            }
+                          >
+                            拒绝
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  {hunk.lines.map((line, li) => (
+                    <div key={li} className={`diff-line ${line.kind}`}>
+                      <span className="diff-sign">
+                        {line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}
+                      </span>
+                      <span>{line.text || '\u00a0'}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+          <div className="edit-actions">
+            <button
+              type="button"
+              className="ghost-sm"
+              onClick={() => {
+                setShowInlineDiff(true);
+                void openFile(card.file ?? '', hunks[0]?.newStart);
+              }}
+            >
+              <Icon name="code" size={11} />
+              打开文件
+            </button>
+            <span className="spacer" />
+            {accepted ? (
+              <span className="accepted-tag">
+                <Icon name="check" size={11} />
+                已保留
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="ghost-sm"
+                onClick={() => {
+                  setAcceptedEdits((prev) => ({ ...prev, [card.key]: true }));
+                  if (card.file) {
+                    setPendingReviewFiles((prev) => {
+                      if (!prev[card.file!]) return prev;
+                      const next = { ...prev };
+                      delete next[card.file!];
+                      return next;
+                    });
+                  }
+                }}
+              >
+                保留
+              </button>
+            )}
+            <button
+              type="button"
+              className="ghost-sm danger-text"
+              onClick={() => void undo(false)}
+              title="撤销最近一次编辑"
+            >
+              <Icon name="undo" size={11} />
+              撤销
+            </button>
+          </div>
+        </div>
+      );
+    }
+    if (card.kind === 'question') {
+      return (
+        <QuestionCardView
+          key={card.key}
+          card={card}
+          answer={card.callId ? questionAnswers[card.callId] : undefined}
+          onAnswer={(callId, answer) => void answerQuestion(callId, answer)}
+        />
+      );
+    }
+    if (card.kind === 'approval') {
+      const done = card.callId ? answered[card.callId] === true : false;
+      return (
+        <div key={card.key} className={`approval-card ${done ? 'done' : ''}`}>
+          <div className="approval-head">
+            <span className="approval-icon">
+              <Icon name="alert" size={13} />
+            </span>
+            <span className="approval-title">需要你的确认</span>
+            {done && <span className="done-chip">已处理</span>}
+          </div>
+          <code className="approval-command">{card.title}</code>
+          {card.text && <div className="approval-reason">{card.text}</div>}
+          {!done && (
+            <div className="approval-actions">
+              <button
+                type="button"
+                className="btn-primary sm"
+                onClick={() => void answerApproval(card.callId ?? '', true, false)}
+              >
+                允许
+              </button>
+              <button
+                type="button"
+                className="btn-ghost sm"
+                onClick={() => void answerApproval(card.callId ?? '', false, false)}
+              >
+                拒绝
+              </button>
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => void answerApproval(card.callId ?? '', true, true)}
+              >
+                本会话始终允许
+              </button>
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => void answerApproval(card.callId ?? '', false, true)}
+              >
+                始终拒绝
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+    if (card.kind === 'tool') {
+      const activity = toolActivity(card);
+      const activityClass =
+        card.ok === true ? 'ok' : card.ok === false ? 'failed' : 'running';
+      return (
+        <details
+          key={card.key}
+          className={`tool-card ${activityClass}`}
+          open={card.ok === false}
+          title={card.tool ?? 'tool'}
+        >
+          <summary className="tool-head">
+            <span className="tool-status">
+              {card.ok === undefined ? (
+                <span className="spinner tiny" />
+              ) : card.ok === false ? (
+                <Icon name="close" size={11} />
+              ) : (
+                <Icon name={activity.icon} size={12} />
+              )}
+            </span>
+            <span className="tool-label">{activity.label}</span>
+            {card.risk && card.risk !== 'allow' && <span className={`risk-chip ${card.risk}`}>{card.risk}</span>}
+            <Icon name="chevronRight" size={11} className="tool-chevron" />
+          </summary>
+          <div className="tool-body">
+            {card.input !== undefined && (
+              <pre className="tool-code">{JSON.stringify(card.input, null, 2)}</pre>
+            )}
+            <pre className="tool-output">{card.text || '无输出'}</pre>
+          </div>
+        </details>
+      );
+    }
+    if (card.kind === 'user') {
+      return (
+        <div key={card.key} className="msg user-msg">
+          <div className="user-bubble">{card.text}</div>
+        </div>
+      );
+    }
+    if (card.kind === 'assistant') {
+      return (
+        <div key={card.key} className="msg assistant-msg">
+          <div className="assistant-avatar">
+            <Icon name="sparkle" size={11} />
+          </div>
+          <div className="assistant-body">
+            <MarkdownContent text={card.text ?? ''} />
+          </div>
+        </div>
+      );
+    }
+    if (card.kind === 'thinking') {
+      const thinkingText = card.text ?? '';
+      const live = busy && info?.state === 'thinking' && cardIndex === cards.length - 1;
+      return (
+        <ThinkingNode
+          key={`${info?.sessionId ?? ''}-${card.key}`}
+          text={thinkingText}
+          live={live}
+        />
+      );
+    }
+    if (card.kind === 'replan') {
+      return (
+        <div key={card.key} className="sys-card replan">
+          <Icon name="refresh" size={13} />
+          <div>
+            <div className="sys-title">{card.title}</div>
+            {card.text && <div className="sys-detail">{card.text}</div>}
+          </div>
+        </div>
+      );
+    }
+    if (card.kind === 'critic') {
+      return (
+        <div key={card.key} className={`sys-card critic ${card.ok ? 'critic-ok' : 'critic-warn'}`}>
+          <Icon name={card.ok ? 'check' : 'alert'} size={13} />
+          <div>
+            <div className="sys-title">
+              {card.title} · {card.ok ? '通过' : '需关注'}
+            </div>
+            <div className="sys-detail">{card.text}</div>
+            {(card.issues ?? []).map((issue, index) => (
+              <div key={index} className="sys-detail">
+                · {issue}
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    if (card.kind === 'undo') {
+      return (
+        <div key={card.key} className="sys-card undo">
+          <Icon name="undo" size={13} />
+          <div className="sys-detail">{card.text}</div>
+        </div>
+      );
+    }
+    if (card.kind === 'error') {
+      return (
+        <div key={card.key} className="sys-card error">
+          <Icon name="alert" size={13} />
+          <div>
+            <div className="sys-title">{card.title}</div>
+            <div className="sys-detail">{card.text}</div>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div key={card.key} className={`turn-summary outcome-${card.outcome ?? 'event'}`}>
+        <span className="outcome-dot" />
+        <span>回合{outcomeLabel(card.outcome)}</span>
+        <span className="summary-meta">{card.text}</span>
+      </div>
+    );
+  };
+
+  const activityItems: Array<{ id: string; icon: IconName; label: string; active?: boolean; action: () => void }> = [
+    {
+      id: 'explorer',
+      icon: 'explorer',
+      label: '资源管理器',
+      active: sidebarOpen && sidebarTab === 'explorer',
+      action: () => selectSidebar('explorer'),
+    },
+    {
+      id: 'search',
+      icon: 'search',
+      label: '检索代码 (Ctrl+K)',
+      active: sidebarOpen && sidebarTab === 'search',
+      action: () => selectSidebar('search'),
+    },
+    {
+      id: 'sessions',
+      icon: 'clock',
+      label: '会话历史',
+      active: sidebarOpen && sidebarTab === 'sessions',
+      action: () => selectSidebar('sessions'),
+    },
+    {
+      id: 'git',
+      icon: 'git',
+      label: '源代码管理',
+      active: sidebarOpen && sidebarTab === 'git',
+      action: () => selectSidebar('git'),
+    },
+    {
+      id: 'governance',
+      icon: 'shield',
+      label: '治理与审计',
+      active: governanceOpen,
+      action: () => setGovernanceOpen(true),
+    },
+    {
+      id: 'terminal',
+      icon: 'play',
+      label: '终端输出',
+      active: bottomOpen && bottomTab === 'terminal',
+      action: () => {
+        setBottomOpen(true);
+        setBottomTab('terminal');
+      },
+    },
+  ];
+
+  return (
+    <div className="app">
+      <header className="titlebar">
+        <div className="titlebar-left">
+          <div className="traffic">
+            <span className="t-red" />
+            <span className="t-yellow" />
+            <span className="t-green" />
+          </div>
+          <div className="brand-badge">
+            <Icon name="sparkle" size={12} />
+          </div>
+          <span className="brand-name">Loom</span>
+          <span className="titlebar-sep" />
+          <button
+            type="button"
+            className="workspace-chip"
+            onClick={() => {
+              setSidebarOpen(true);
+              setSidebarTab('explorer');
+            }}
+            title={info?.workspaceRoot ?? ''}
+          >
+            <Icon name="folder" size={13} />
+            <span>{workspaceName}</span>
+            <Icon name="chevronDown" size={11} />
+          </button>
+        </div>
+        <button type="button" className="command-center" onClick={focusSearch} title={tr('app.searchPlaceholder')}>
+          <Icon name="search" size={13} />
+          <span>{tr('app.searchPlaceholder')}</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+        <div className="titlebar-right">
+          <span
+            className={`conn-dot ${ready ? 'online' : ''}`}
+            title={ready ? '桥接服务已连接' : '正在连接桥接服务…'}
+          />
+          <button
+            type="button"
+            className={`icon-btn ${sidebarOpen ? 'active' : ''}`}
+            onClick={() => setSidebarOpen((prev) => !prev)}
+            title="切换侧栏 (Ctrl+B)"
+          >
+            <Icon name="sidebar" size={15} />
+          </button>
+          <button
+            type="button"
+            className={`icon-btn ${bottomOpen ? 'active' : ''}`}
+            onClick={() => setBottomOpen((prev) => !prev)}
+            title="切换底部面板 (Ctrl+J)"
+          >
+            <Icon name="terminal" size={15} />
+          </button>
+          <button
+            type="button"
+            className={`icon-btn ${agentOpen ? 'active' : ''}`}
+            onClick={() => setAgentOpen((prev) => !prev)}
+            title="切换 Agent 面板"
+          >
+            <Icon name="panel" size={15} />
+          </button>
+        </div>
+      </header>
+
+      {info?.providerStatus && (info.providerStatus.offline || info.providerStatus.degraded) && (
+        <div
+          className={`provider-banner ${info.providerStatus.offline ? 'offline' : 'degraded'}`}
+          role="alert"
+        >
+          <Icon name="alert" size={13} />
+          <span>
+            {tr(info.providerStatus.offline ? 'provider.offline' : 'provider.degraded')}
+            {info.providerStatus.message || '模型服务状态异常'}
+          </span>
+          <span className="spacer" />
+          <button type="button" className="ghost-sm" onClick={() => void retryProvider()}>
+            {tr('provider.retry')}
+          </button>
+        </div>
+      )}
+
+      <div className="workspace">
+        <nav className="activitybar" aria-label="活动栏">
+          <div className="activity-top">
+            {activityItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`activity-btn ${item.active ? 'active' : ''}`}
+                onClick={item.action}
+                title={item.label}
+              >
+                <Icon name={item.icon} size={19} />
+                {item.id === 'explorer' && changedList.length > 0 && (
+                  <span className="activity-badge">{changedList.length}</span>
+                )}
+                {item.id === 'git' && gitCount > 0 && (
+                  <span className="activity-badge git">{gitCount}</span>
+                )}
+              </button>
+            ))}
+          </div>
+          <div className="activity-bottom">
+            <button
+              type="button"
+              className="activity-btn"
+              title="设置"
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Icon name="settings" size={18} />
+            </button>
+          </div>
+        </nav>
+
+        {sidebarOpen && (
+          <aside className="sidebar">
+            {sidebarTab === 'explorer' ? (
+              <>
+                <div className="sidebar-head">
+                  <span>资源管理器</span>
+                  <button
+                    type="button"
+                    className="icon-btn tiny"
+                    title="刷新文件树"
+                    onClick={() => void refreshTree()}
+                  >
+                    <Icon name="refresh" size={12} />
+                  </button>
+                </div>
+                <div className="tree-toolbar" title={info?.workspaceRoot}>
+                  <span className="workspace-label">
+                    <Icon name="folderOpen" size={12} />
+                    {workspaceName}
+                  </span>
+                </div>
+                <div className="tree-scroll">
+                  {tree.length === 0 ? (
+                    <div className="empty-hint">{treeLoading ? '正在读取工作区…' : '工作区为空'}</div>
+                  ) : (
+                    <FileTreeView
+                      nodes={tree}
+                      expanded={expandedDirs}
+                      onToggle={toggleDir}
+                      onOpen={(path) => void openFile(path)}
+                      activeFile={activeFile}
+                      changedFiles={changedFiles}
+                    />
+                  )}
+                </div>
+                <div className="changes-panel">
+                  <div className="section-title">
+                    <span>
+                      AGENT 变更
+                      {changedList.length > 0 && <span className="section-count">{changedList.length}</span>}
+                    </span>
+                    {changedList.length > 0 && (
+                      <div className="section-actions">
+                        <button type="button" title="撤销最近编辑" onClick={() => void undo(false)}>
+                          <Icon name="undo" size={11} />
+                        </button>
+                        <button type="button" title="撤销全部编辑" onClick={() => void undo(true)}>
+                          全部
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {changedList.length === 0 ? (
+                    <div className="empty-hint small">暂无变更</div>
+                  ) : (
+                    changedList.map((file) => (
+                      <button
+                        key={file}
+                        type="button"
+                        className={`change-row ${activeFile === file ? 'active' : ''}`}
+                        onClick={() => void openFile(file)}
+                        title={file}
+                      >
+                        <span className="change-dot" />
+                        <span className="change-path">{file}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </>
+            ) : sidebarTab === 'search' ? (
+              <div className="search-panel">
+                <div className="sidebar-head">
+                  <span>检索</span>
+                  <button
+                    type="button"
+                    className="icon-btn tiny"
+                    title="关闭"
+                    onClick={() => setSidebarOpen(false)}
+                  >
+                    <Icon name="close" size={12} />
+                  </button>
+                </div>
+                <div className="search-box">
+                  <Icon name="search" size={13} />
+                  <input
+                    ref={searchInputRef}
+                    id="loom-search"
+                    name="loom-search"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        void runSearch();
+                      }
+                    }}
+                    placeholder="搜索符号、文件或语义描述"
+                    spellCheck={false}
+                  />
+                  {searching && <span className="spinner" />}
+                </div>
+                <div className="search-meta-row">
+                  <span className="meta-chip">
+                    <span className="chip-dot accent" />
+                    vector {shortVector(info?.search.vector)}
+                  </span>
+                  <span className="meta-chip">
+                    <span className="chip-dot purple" />
+                    rerank {info?.search.rerank ?? 'off'}
+                  </span>
+                  <span className="meta-chip">
+                    <span className="chip-dot green" />
+                    emb {info?.search.embedding ?? '-'}
+                  </span>
+                </div>
+                {searchResults.length === 0 ? (
+                  <div className="search-empty">
+                    <p>融合词法、语法结构、调用图与向量语义，再由小模型重排结果。</p>
+                    <button
+                      type="button"
+                      className="example-chip"
+                      onClick={() => {
+                        setSearchQuery('verifyPassword');
+                        void runSearch('verifyPassword');
+                      }}
+                    >
+                      试试：verifyPassword
+                    </button>
+                  </div>
+                ) : (
+                  <div className="search-results">
+                    <div className="results-head">找到 {searchResults.length} 个相关代码块</div>
+                    {searchResults.map((hit, index) => (
+                      <button
+                        key={`${hit.path}:${hit.startLine}:${index}`}
+                        type="button"
+                        className="search-hit"
+                        onClick={() => void openFile(hit.path, hit.startLine)}
+                      >
+                        <div className="hit-head">
+                          <span className={`file-glyph small ${fileClass(hit.path)}`}>{fileGlyph(hit.path)}</span>
+                          <span className="hit-symbol">{hit.symbol || baseName(hit.path)}</span>
+                          <span className="hit-score">{hit.score.toFixed(2)}</span>
+                        </div>
+                        <div className="hit-path">
+                          {hit.path}:{hit.startLine}
+                        </div>
+                        <div className="hit-reasons">
+                          {hit.reason.split('+').map((reason) => (
+                            <span key={reason} className={`reason-chip reason-${reason}`}>
+                              {reason}
+                            </span>
+                          ))}
+                        </div>
+                        <pre className="hit-snippet">{hit.text.split('\n').slice(0, 4).join('\n')}</pre>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : sidebarTab === 'git' ? (
+              <div className="git-panel">
+                <div className="sidebar-head">
+                  <span>源代码管理</span>
+                  <div className="head-actions">
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      title="刷新 Git 状态"
+                      onClick={() => void refreshGit()}
+                    >
+                      <Icon name="refresh" size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      title="关闭"
+                      onClick={() => setSidebarOpen(false)}
+                    >
+                      <Icon name="close" size={12} />
+                    </button>
+                  </div>
+                </div>
+                <div className="git-branch-row" title={info?.workspaceRoot ?? ''}>
+                  <Icon name="git" size={13} />
+                  <span className="git-branch-name">
+                    {gitLoading && !gitStatus ? '读取中…' : gitStatus?.branch ?? '未检测到分支'}
+                  </span>
+                  {gitLoading && gitStatus && <span className="spinner tiny" />}
+                  {gitCount > 0 && <span className="git-count">{gitCount}</span>}
+                </div>
+                <div className="git-scroll">
+                  {!gitStatus ? (
+                    <div className="empty-hint">{gitLoading ? '正在读取 Git 状态…' : '尚未读取 Git 状态'}</div>
+                  ) : !gitStatus.available ? (
+                    <div className="empty-hint">{gitStatus.error ?? '当前工作区不是 Git 仓库'}</div>
+                  ) : gitCount === 0 ? (
+                    <div className="empty-hint">工作区干净，没有待处理的变更。</div>
+                  ) : (
+                    [
+                      { key: 'staged', title: '暂存的更改', items: gitStagedFiles, forceStaged: true },
+                      { key: 'unstaged', title: '更改', items: gitUnstagedFiles, forceStaged: false },
+                    ].map((group) =>
+                      group.items.length === 0 ? null : (
+                        <div key={group.key} className="git-group">
+                          <div className="section-title">
+                            <span>
+                              {group.title}
+                              <span className="section-count">{group.items.length}</span>
+                            </span>
+                          </div>
+                          {group.items.map((file) => {
+                            const meta = gitStatusMeta(file.status);
+                            const expectedStaged =
+                              group.forceStaged || (file.staged && !file.unstaged);
+                            const active = gitDiff?.path === file.path && gitDiff.staged === expectedStaged;
+                            return (
+                              <button
+                                key={`${group.key}:${file.path}`}
+                                type="button"
+                                className={`git-file ${active ? 'active' : ''}`}
+                                onClick={() => void openGitDiff(file, group.forceStaged)}
+                                title={`${file.path} · ${meta.label}（${file.code}）`}
+                              >
+                                <span className={`git-status status-${file.status}`}>{meta.letter}</span>
+                                <span className="git-path">{file.path}</span>
+                                <span className="git-code">{file.code.trim()}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ),
+                    )
+                  )}
+                </div>
+                <div className="git-foot">
+                  <Icon name="branch" size={11} />
+                  点击变更查看与工作区/暂存区的差异
+                </div>
+              </div>
+            ) : (
+              <div className="sessions-panel">
+                <div className="sidebar-head">
+                  <span>会话历史</span>
+                  <div className="head-actions">
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      title="刷新会话"
+                      onClick={() => void refreshSessions()}
+                    >
+                      <Icon name="refresh" size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      title="关闭"
+                      onClick={() => setSidebarOpen(false)}
+                    >
+                      <Icon name="close" size={12} />
+                    </button>
+                  </div>
+                </div>
+                <div className="sessions-toolbar">
+                  <button
+                    type="button"
+                    className="btn-primary sm new-session-btn"
+                    onClick={() => void createSession()}
+                    disabled={!ready || busy || switchingSession}
+                    title={busy ? '任务运行中，暂不能新建会话' : '新建会话'}
+                  >
+                    <Icon name="plus" size={11} />
+                    新建会话
+                  </button>
+                </div>
+                <div className="sessions-scroll">
+                  {sessionsLoading && sessions.length === 0 ? (
+                    <div className="empty-hint">正在读取会话历史…</div>
+                  ) : sessions.length === 0 ? (
+                    <div className="empty-hint">暂无历史会话。</div>
+                  ) : (
+                    sessions.map((session) => {
+                      const active = session.id === activeSessionId;
+                      return (
+                        <div key={session.id} className={`session-row ${active ? 'active' : ''}`}>
+                          <button
+                            type="button"
+                            className="session-main"
+                            onClick={() => {
+                              if (!active && !busy && !switchingSession) void switchSession(session.id);
+                            }}
+                            disabled={busy || switchingSession}
+                            title={session.title}
+                          >
+                            <span className="session-dot" />
+                            <span className="session-text">
+                              <span className="session-title">{session.title}</span>
+                              <span className="session-time">
+                                {formatSessionTime(session.updatedAt)}
+                                {active ? ' · 当前' : ''}
+                              </span>
+                            </span>
+                          </button>
+                          <div className="session-actions">
+                            <button
+                              type="button"
+                              className="session-action"
+                              title="重命名会话"
+                              onClick={() => void renameSession(session)}
+                              disabled={switchingSession}
+                            >
+                              <Icon name="edit" size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="session-action danger"
+                              title={active ? '当前会话不可删除' : '删除会话'}
+                              onClick={() => void deleteSession(session)}
+                              disabled={active || busy || switchingSession}
+                            >
+                              <Icon name="close" size={11} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+                <div className="sessions-foot">
+                  <Icon name="clock" size={11} />
+                  会话保存在本机，按最近活跃时间排序
+                </div>
+              </div>
+            )}
+          </aside>
+        )}
+
+        <main className="main">
+          <section className="editor">
+            {gitDiff ? (
+              <div className="git-diff-panel">
+                <div className="editor-toolbar git-diff-toolbar">
+                  <div className="breadcrumbs">
+                    <Icon name="diff" size={12} />
+                    <span className="crumb">{gitDiff.path}</span>
+                    <span className={`git-stage-tag ${gitDiff.staged ? 'staged' : ''}`}>
+                      {gitDiff.staged ? '暂存区' : '工作区'}
+                    </span>
+                  </div>
+                  <div className="editor-actions">
+                    <button
+                      type="button"
+                      className="ghost-sm"
+                      onClick={() => void openFile(gitDiff.path)}
+                    >
+                      <Icon name="file" size={11} />
+                      打开文件
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-sm"
+                      onClick={() => {
+                        gitDiffReqRef.current += 1;
+                        setGitDiff(null);
+                      }}
+                    >
+                      <Icon name="close" size={11} />
+                      关闭
+                    </button>
+                  </div>
+                </div>
+                <div className="git-diff-body">
+                  {gitDiff.loading ? (
+                    <div className="editor-loading">
+                      <span className="spinner" />
+                      正在读取差异…
+                    </div>
+                  ) : gitDiff.error ? (
+                    <div className="diff-notice error">{gitDiff.error}</div>
+                  ) : gitDiff.data?.binary ? (
+                    <div className="diff-notice">二进制文件，不展示文本差异。</div>
+                  ) : gitDiffRows.length === 0 ? (
+                    <div className="diff-notice">没有可展示的文本差异。</div>
+                  ) : (
+                    <>
+                      {gitDiff.data?.truncated && (
+                        <div className="diff-notice">差异内容过长，已截断显示。</div>
+                      )}
+                      <div className="git-diff-view">
+                        {gitDiffRows.map((row, index) => (
+                          <div key={index} className={`gd-row gd-${row.kind}`}>
+                            <span className="gd-no">{row.oldNo}</span>
+                            <span className="gd-no">{row.newNo}</span>
+                            <span className="gd-sign">
+                              {row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : row.kind === 'ctx' ? ' ' : ''}
+                            </span>
+                            <span className="gd-text">{row.text || '\u00a0'}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : openTabs.length > 0 ? (
+              <>
+                <div className="tabs">
+                  {openTabs.map((path) => (
+                    <div
+                      key={path}
+                      className={`tab ${activeFile === path ? 'active' : ''}`}
+                      onClick={() => void openFile(path)}
+                      title={path}
+                    >
+                      <span className={`file-glyph small ${fileClass(path)}`}>{fileGlyph(path)}</span>
+                      <span className="tab-name">{baseName(path)}</span>
+                      {drafts[path] !== undefined && drafts[path] !== files[path] && (
+                        <span className="tab-dot dirty" title="未保存的修改" />
+                      )}
+                      {changedFiles[path] && <span className="tab-dot" title="Agent 已修改" />}
+                      <button
+                        type="button"
+                        className="tab-close"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          closeTab(path);
+                        }}
+                        title="关闭标签"
+                      >
+                        <Icon name="close" size={11} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="editor-toolbar">
+                  <div className="breadcrumbs">
+                    <span>{workspaceName}</span>
+                    {activeFile?.split('/').map((part, index) => (
+                      <span key={`${part}-${index}`} className="crumb">
+                        <Icon name="chevronRight" size={10} />
+                        {part}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="editor-actions">
+                    {activeFile && changedFiles[activeFile] && (
+                      <span className="changed-badge">
+                        <span className="dot" />
+                        已修改
+                      </span>
+                    )}
+                    {activeFile && <span className="lang-badge">{fileLanguage(activeFile)}</span>}
+                    {activeFile && isEditing && (
+                      <>
+                        {activeDirty && <span className="unsaved-badge">未保存</span>}
+                        <button
+                          type="button"
+                          className="btn-primary sm save-btn"
+                          onClick={() => void saveFile(activeFile)}
+                          disabled={!activeDirty || saving}
+                        >
+                          <Icon name="check" size={11} />
+                          {saving ? '保存中' : '保存'}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-sm"
+                          onClick={() => cancelEdit(activeFile)}
+                          disabled={saving}
+                        >
+                          取消
+                        </button>
+                      </>
+                    )}
+                    {activeFile && inlineEdit && inlineEdit.hunks.length > 0 && !isEditing && (
+                      <button
+                        type="button"
+                        className={`ghost-sm inline-diff-toggle ${showInlineDiff ? 'active' : ''}`}
+                        onClick={() => setShowInlineDiff((prev) => !prev)}
+                        title="切换内联 diff 审阅"
+                      >
+                        <Icon name="diff" size={11} />
+                        内联 diff
+                      </button>
+                    )}
+                    {activeFile && !isEditing && (
+                      <button type="button" className="ghost-sm" onClick={() => startEdit(activeFile)}>
+                        <Icon name="code" size={11} />
+                        编辑
+                      </button>
+                    )}
+                    {activeFile && changedFiles[activeFile] && !isEditing && (
+                      <button type="button" className="ghost-sm" onClick={() => void undo(false)}>
+                        <Icon name="undo" size={11} />
+                        撤销
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className={`editor-body ${isEditing ? 'editing' : ''}`}>
+                  {activeFile && files[activeFile] !== undefined ? (
+                    isEditing ? (
+                      <div className="editor-edit">
+                        <div className="edit-gutter" ref={gutterRef} aria-hidden="true">
+                          {Array.from({ length: draftLineCount }, (_, index) => (
+                            <div key={index} className="edit-line-no">
+                              {index + 1}
+                            </div>
+                          ))}
+                        </div>
+                        <textarea
+                          ref={editorRef}
+                          className="edit-textarea"
+                          value={draftValue}
+                          onChange={(event) => {
+                            if (activeFile) updateDraft(activeFile, event.target.value);
+                          }}
+                          onScroll={(event) => {
+                            if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
+                          }}
+                          onKeyDown={onEditorKeyDown}
+                          spellCheck={false}
+                          wrap="off"
+                          aria-label={`编辑 ${activeFile}`}
+                        />
+                      </div>
+                    ) : showInlineDiff && inlineEdit ? (
+                      <InlineDiffView
+                        callId={inlineEdit.callId}
+                        file={inlineEdit.file}
+                        hunks={inlineEdit.hunks}
+                        hunkStates={hunkStates}
+                        onKeep={keepHunk}
+                        onReject={(callId, file, index, hunk) => void rejectHunk(callId, file, index, hunk)}
+                      />
+                    ) : (
+                      <CodeViewer path={activeFile} text={files[activeFile]!} activeLine={activeLine} />
+                    )
+                  ) : (
+                    <div className="editor-loading">
+                      <span className="spinner" />
+                      正在加载文件…
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="editor-empty">
+                <div className="empty-orbit">
+                  <div className="empty-logo">
+                    <Icon name="sparkle" size={28} />
+                  </div>
+                </div>
+                <h2>
+                  Loom <span>Workspace</span>
+                </h2>
+                <p>AI 原生编码工作区 · 从左侧选择文件，或直接向右侧 Agent 描述任务</p>
+                <div className="empty-actions">
+                  <button type="button" className="btn-ghost" onClick={focusSearch}>
+                    <Icon name="search" size={14} />
+                    检索代码
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => {
+                      setSidebarOpen(true);
+                      setSidebarTab('explorer');
+                    }}
+                  >
+                    <Icon name="explorer" size={14} />
+                    浏览文件
+                  </button>
+                </div>
+                <div className="shortcut-grid">
+                  <div>
+                    <kbd>Ctrl K</kbd>
+                    <span>全局检索</span>
+                  </div>
+                  <div>
+                    <kbd>Enter</kbd>
+                    <span>发送消息</span>
+                  </div>
+                  <div>
+                    <kbd>Shift Enter</kbd>
+                    <span>换行</span>
+                  </div>
+                  <div>
+                    <kbd>Ctrl J</kbd>
+                    <span>底部面板</span>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {bottomOpen && (
+            <section className={`bottom-panel ${bottomTab === 'terminal' ? 'terminal-active' : ''}`}>
+              <div className="bottom-tabs">
+                <button
+                  type="button"
+                  className={bottomTab === 'terminal' ? 'active' : ''}
+                  onClick={() => setBottomTab('terminal')}
+                >
+                  终端
+                </button>
+                <button
+                  type="button"
+                  className={bottomTab === 'output' ? 'active' : ''}
+                  onClick={() => setBottomTab('output')}
+                >
+                  输出
+                </button>
+                <button
+                  type="button"
+                  className={bottomTab === 'problems' ? 'active' : ''}
+                  onClick={() => setBottomTab('problems')}
+                >
+                  问题
+                  {problems.length > 0 && <span className="count-badge">{problems.length}</span>}
+                </button>
+                <span className="spacer" />
+                <button
+                  type="button"
+                  className="icon-btn tiny"
+                  onClick={() => setBottomOpen(false)}
+                  title="关闭面板"
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+              <div className={`bottom-body ${bottomTab === 'terminal' ? 'terminal-body' : ''}`}>
+                {bottomTab === 'terminal' && (
+                  <Suspense fallback={<div className="panel-empty">正在加载终端…</div>}>
+                    <TerminalPanel fontSize={uiPrefs.terminalFontSize} />
+                  </Suspense>
+                )}
+                {bottomTab === 'output' &&
+                  (events.length === 0 ? (
+                    <div className="panel-empty">暂无可观测事件。</div>
+                  ) : (
+                    <div className="output-view">
+                      {events.slice(-120).map((ev, index) => (
+                        <div key={`${ev.seq ?? index}-${index}`} className="output-row">
+                          <span className="out-seq">#{ev.seq ?? '-'}</span>
+                          <span className={`out-type type-${ev.type.replace(/\./g, '-')}`}>{ev.type}</span>
+                          <span className="out-data">{JSON.stringify(ev.data ?? {}).slice(0, 180)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                {bottomTab === 'problems' &&
+                  (problems.length === 0 ? (
+                    <div className="panel-empty">没有发现错误或失败的工具调用。</div>
+                  ) : (
+                    <div className="problems-view">
+                      {problems.map((item) => (
+                        <div key={item.key} className="problem-row">
+                          <Icon name="alert" size={13} />
+                          <span className="problem-title">{item.title}</span>
+                          <span className="problem-detail">{item.detail}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+              </div>
+            </section>
+          )}
+        </main>
+
+        {agentOpen && (
+          <aside className="agent">
+            <div className="agent-header">
+              <div className="agent-brand">
+                <span className="agent-logo">
+                  <Icon name="sparkle" size={12} />
+                </span>
+                <span>Loom Agent</span>
+              </div>
+              <div className="agent-tabs">
+                {(['Agent', 'Chat', 'Builder'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={agentMode === mode ? 'active' : ''}
+                    onClick={() => setAgentMode(mode)}
+                  >
+                    {mode}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="icon-btn tiny"
+                onClick={() => setAgentOpen(false)}
+                title="收起面板"
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+            <div className="agent-context">
+              <span className="context-pill" title={info?.workspaceRoot}>
+                <Icon name="folder" size={11} />
+                {workspaceName}
+              </span>
+              <span className="context-pill">
+                <Icon name="code" size={11} />
+                {info?.provider ?? '连接中'}
+              </span>
+              <span
+                className={`state-pill state-${displayState}`}
+                role="status"
+                aria-live="polite"
+                data-state={displayState}
+                title={`会话状态：${displayStateText}`}
+              >
+                <span className="dot" />
+                {displayStateText}
+              </span>
+            </div>
+
+            <div className="chat-scroll">
+              {cards.length === 0 ? (
+                <div className="chat-welcome">
+                  <div className="welcome-mark">
+                    <Icon name="sparkle" size={20} />
+                  </div>
+                  <h3>今天想构建什么？</h3>
+                  <p>我可以检索整个代码库、解释实现、修改代码并运行校验。</p>
+                  <div className="suggestion-list">
+                    {SUGGESTIONS.map((suggestion) => (
+                      <button
+                        key={suggestion}
+                        type="button"
+                        onClick={() => {
+                          setPrompt(suggestion);
+                          requestAnimationFrame(() => composerRef.current?.focus());
+                        }}
+                      >
+                        <span>{suggestion}</span>
+                        <Icon name="arrowUp" size={12} />
+                      </button>
+                    ))}
+                  </div>
+                  <div className="welcome-hint">
+                    <span className="pulse-dot" />
+                    检索增强已启用：{shortVector(info?.search.vector)} · rerank {info?.search.rerank ?? 'off'} · 摘要{' '}
+                    {info?.summaryModel ?? 'off'}
+                  </div>
+                </div>
+              ) : (
+                cards.map((card, cardIndex) => renderCard(card, cardIndex))
+              )}
+              <div ref={chatEndRef} />
+            </div>
+
+            {notice && (
+              <div className="notice-bar">
+                <Icon name="alert" size={13} />
+                <span>{notice}</span>
+                <button type="button" className="icon-btn tiny" onClick={() => setNotice(null)} title="关闭提示">
+                  <Icon name="close" size={11} />
+                </button>
+              </div>
+            )}
+
+            <div className="composer-wrap">
+              {reviewLocked && (
+                <div className="review-banner" role="status">
+                  <Icon name="diff" size={13} />
+                  <span>{tr('review.banner', { count: Object.keys(pendingReviewFiles).length })}</span>
+                  <span className="spacer" />
+                  <button type="button" className="btn-primary sm" onClick={acceptAllChanges}>
+                    {tr('review.acceptAll')}
+                  </button>
+                </div>
+              )}
+              {showBudgetDetails && (
+                <div className="budget-details">
+                  <div className="budget-details-head">
+                    <span>上下文构成（估算 tokens）</span>
+                    <button
+                      type="button"
+                      className="icon-btn tiny"
+                      onClick={() => setShowBudgetDetails(false)}
+                      title="关闭"
+                    >
+                      <Icon name="close" size={10} />
+                    </button>
+                  </div>
+                  {Object.entries(budget.breakdown)
+                    .filter(([, value]) => value > 0)
+                    .map(([key, value]) => (
+                      <div key={key} className="budget-row">
+                        <span>{budgetSectionLabel(key)}</span>
+                        <span>{value} tok</span>
+                      </div>
+                    ))}
+                  {Object.values(budget.breakdown).every((value) => value <= 0) && (
+                    <div className="budget-row">
+                      <span>暂无装配数据，发送消息后显示</span>
+                      <span>-</span>
+                    </div>
+                  )}
+                  <div className="budget-row">
+                    <span>合计</span>
+                    <span>
+                      {budget.used} / {budget.limit || '-'} tok
+                    </span>
+                  </div>
+                </div>
+              )}
+              <div className="composer">
+                <textarea
+                  ref={composerRef}
+                  id="loom-composer"
+                  name="loom-composer"
+                  value={prompt}
+                  rows={2}
+                  onChange={(event) => setPrompt(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      void send();
+                    }
+                  }}
+                  placeholder={tr('composer.placeholder', { mode: agentMode })}
+                  disabled={busy}
+                />
+                <div className="composer-bar">
+                  <div className="composer-left">
+                    <span className="context-chip" title="当前工作区上下文">
+                      <span className="chip-dot accent" />
+                      @workspace
+                    </span>
+                    {promptRefs.map((ref) => (
+                      <button
+                        key={ref.raw}
+                        type="button"
+                        className="context-chip ref-chip"
+                        title="点击移除引用"
+                        onClick={() => setPrompt((prev) => removePromptRef(prev, ref.raw))}
+                      >
+                        {ref.label}
+                        <Icon name="close" size={9} />
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="mode-chip"
+                      onClick={() =>
+                        setAgentMode((prev) => (prev === 'Agent' ? 'Chat' : prev === 'Chat' ? 'Builder' : 'Agent'))
+                      }
+                    >
+                      {agentMode}
+                      <Icon name="chevronDown" size={10} />
+                    </button>
+                  </div>
+                  <div className="composer-right">
+                    {info?.canResume && !busy && (
+                      <button type="button" className="ghost-sm" onClick={() => void resume()}>
+                        <Icon name="refresh" size={11} />
+                        恢复
+                      </button>
+                    )}
+                    <TokenRing
+                      used={budget.used}
+                      limit={budget.limit}
+                      onClick={() => setShowBudgetDetails((prev) => !prev)}
+                    />
+                    {busy ? (
+                      <button
+                        type="button"
+                        className="send-btn stop"
+                        data-state="running"
+                        onClick={() => void stop()}
+                        title="停止任务"
+                        aria-label="停止任务"
+                      >
+                        <Icon name="stop" size={13} />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`send-btn ${canSend ? 'ready' : 'idle'}`}
+                        data-state={canSend ? 'ready' : 'default'}
+                        onClick={() => void send()}
+                        disabled={!canSend}
+                        title={reviewLocked ? tr('review.locked') : canSend ? '发送 (Enter)' : '输入内容后可发送'}
+                        aria-label={canSend ? '发送消息' : '请输入内容后发送'}
+                      >
+                        <Icon name="send" size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="composer-foot">{tr('composer.footer')}</div>
+            </div>
+          </aside>
+        )}
+      </div>
+
+      <footer className="statusbar">
+        <div className="status-left">
+          <span className="status-item">
+            <Icon name="branch" size={12} />
+            main
+          </span>
+          <span className="status-item" title={info?.workspaceRoot}>
+            <Icon name="folder" size={11} />
+            {workspaceName}
+          </span>
+          {notice ? (
+            <span className="status-item error" title={notice}>
+              <Icon name="alert" size={11} />
+              {notice}
+            </span>
+          ) : (
+            <span className="status-item">{tr('app.bridgeConnected')}</span>
+          )}
+        </div>
+        <div className="status-right">
+          <span className="status-item" title="沙箱档位">
+            {tr('app.sandbox')} {info?.sandbox ?? '-'}
+          </span>
+          <span className="status-item" title={`向量库 ${info?.search.vector ?? '-'}`}>
+            <Icon name="database" size={11} />
+            {shortVector(info?.search.vector)}
+          </span>
+          <span className="status-item" title={`rerank 模型 ${info?.search.rerank ?? 'off'}`}>
+            rerank {info?.search.rerank ?? 'off'}
+          </span>
+          <span className="status-item" title={`embedding ${info?.search.embedding ?? '-'}`}>
+            emb {info?.search.embedding ?? '-'}
+          </span>
+          <span className="status-item" title="摘要模型">
+            摘要 {info?.summaryModel ?? 'off'}
+          </span>
+          <button
+            type="button"
+            className="status-item status-btn"
+            onClick={() => {
+              setBottomOpen(true);
+              setBottomTab('terminal');
+            }}
+          >
+            <Icon name="terminal" size={11} />
+            终端
+          </button>
+        </div>
+      </footer>
+      {settingsOpen && (
+        <SettingsPanel
+          uiPrefs={uiPrefs}
+          onApplyUiPrefs={(next) => {
+            setUiPrefs(next);
+            saveUiPrefs(next);
+          }}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+      {governanceOpen && <GovernancePanel onClose={() => setGovernanceOpen(false)} />}
+    </div>
+  );
+}

@@ -1,0 +1,87 @@
+import type { ServerResponse } from 'node:http';
+import type {
+  AnyLoomEvent,
+  ModelProvider,
+  ProviderStatus,
+  SessionState,
+  TodoItem,
+} from '@loom/protocol';
+import type { AgentRuntime, ApprovalResult, RunTaskResult } from '@loom/runtime';
+import type { SandboxTier } from '@loom/sandbox';
+import type { GovernanceReport } from '../../domain/governance.ts';
+import type { GitDiffResult, GitStatusResult } from '../../domain/git.ts';
+import type { SessionMeta, SessionTitleSource } from '../../domain/sessions.ts';
+import type { SettingsService } from '../../application/settings-service.ts';
+import type { MemoryService } from '../../application/memory-service.ts';
+import type { SessionRepository, TerminalPort } from '../../application/ports.ts';
+
+export interface SessionSummaryDto {
+  id: string;
+  title: string;
+  titleSource: SessionTitleSource;
+  createdAt: number;
+  updatedAt: number;
+  workspaceRoot: string;
+}
+
+export interface UiStateSnapshot {
+  sessionId: string;
+  sessionTitle: string;
+  workspaceRoot: string;
+  workspaceName: string;
+  provider: string;
+  providerStatus: ProviderStatus;
+  promptVersion: string;
+  roles: unknown;
+  sandbox: SandboxTier;
+  search: { vector: string; rerank: string | null; embedding: string };
+  summaryModel: string | null;
+  state: SessionState;
+  todo: readonly TodoItem[];
+  busy: boolean;
+  canResume: boolean;
+  events: readonly AnyLoomEvent[];
+}
+
+/**
+ * HTTP 接口层上下文：由组合根实现，路由处理器只依赖应用服务与领域接口，
+ * 不直接持有基础设施细节（文件/进程/SDK）。
+ */
+export interface UiHttpContext {
+  workspaceRoot: string;
+  staticDir: string;
+  sessionsDir: string;
+  auditDir: string;
+  settingsService: SettingsService;
+  memoryService: MemoryService;
+  sessions: SessionRepository;
+  terminals: TerminalPort;
+  checkpoints: { remove(sessionId: string): void };
+  sseClients: Set<ServerResponse>;
+  terminalClients: Set<ServerResponse>;
+  pendingApprovals: Map<string, (value: ApprovalResult) => void>;
+  pendingQuestions: Map<string, (value: string | null) => void>;
+  getProvider(): ModelProvider;
+  getProviderStatus(): ProviderStatus;
+  setProviderStatus(status: ProviderStatus): void;
+  refreshProviderStatus(): ProviderStatus;
+  getRuntime(): AgentRuntime;
+  getSessionId(): string;
+  getActiveMeta(): SessionMeta;
+  isBusy(): boolean;
+  isSwitchingSession(): boolean;
+  setSwitchingSession(value: boolean): void;
+  snapshot(): UiStateSnapshot;
+  sessionSummary(meta: SessionMeta): SessionSummaryDto;
+  queueMetaSave(meta: SessionMeta): void;
+  flushMetaSaves(): Promise<void>;
+  broadcastEvent(event: unknown): void;
+  activateSession(meta: SessionMeta): Promise<void>;
+  auditLogPathFor(sessionId: string): string;
+  startTask(prompt: string): Promise<RunTaskResult>;
+  resumeTask(): Promise<RunTaskResult>;
+  stopTask(): void;
+  getGovernanceReport(): Promise<GovernanceReport>;
+  readGitStatus(): Promise<GitStatusResult>;
+  readGitDiff(path: string, staged: boolean): Promise<GitDiffResult>;
+}

@@ -1,0 +1,901 @@
+import type {
+  AnyLoomEvent,
+  BudgetSnapshot,
+  EventMap,
+  EventType,
+  FileEditSummary,
+  ModelMessage,
+  ModelProvider,
+  ProviderStatus,
+  SessionState,
+  TodoItem,
+  ToolCall,
+  ToolResult,
+  Usage,
+} from '@loom/protocol';
+import {
+  ContextEngine,
+  type ContextReference,
+  type ContextSkill,
+  type ContextSnippet,
+} from '@loom/context';
+import { PatchEngine, type UndoAllResult, type UndoResult } from '@loom/patch';
+import { CodeIndex } from '@loom/indexer';
+import type { Sandbox } from '@loom/sandbox';
+import type {
+  LoadedSkill,
+  McpManager,
+  ToolContext,
+  ToolRegistry,
+  ToolSearchEntry,
+} from '@loom/tools';
+import { buildAuditRecord, type AuditLogPort } from '../domain/audit.ts';
+import type {
+  CheckpointStatus,
+  CheckpointStore,
+  PendingToolCall,
+} from '../domain/checkpoint.ts';
+import type { PolicyMode } from '../domain/policy.ts';
+import type {
+  ArtifactRepository,
+  RuntimeEventBus,
+  TraceRecorder,
+} from '../domain/ports.ts';
+import { quotaExceeded, type QuotaLimits } from '../domain/quota.ts';
+import { isSensitiveSkillName, parseSkillDocument } from '../domain/skill.ts';
+import { addUsage, stableStringify, TurnStallDetector } from '../domain/task-loop.ts';
+import type {
+  ApprovalHandler,
+  AskUserHandler,
+  CriticInput,
+  CriticResult,
+  ProcessedToolResult,
+  RunOutcome,
+  RunTaskOptions,
+  RunTaskResult,
+} from './contracts.ts';
+import { runSubagent } from './subagent-runner.ts';
+import { ToolExecutionService } from './tool-executor.ts';
+
+/** 应用服务依赖：全部由组合根注入的端口/协作者，不直接创建基础设施适配器。 */
+export interface AgentRuntimeDeps {
+  sessionId: string;
+  provider: ModelProvider;
+  bus: RuntimeEventBus;
+  sandbox: Sandbox;
+  registry: ToolRegistry;
+  context: ContextEngine;
+  artifacts: ArtifactRepository;
+  patch: PatchEngine;
+  codeIndex: CodeIndex;
+  artifactThresholdBytes: number;
+  subagentProvider?: ModelProvider;
+  approval: ApprovalHandler;
+  askUser?: AskUserHandler;
+  policyMode: PolicyMode;
+  platform?: NodeJS.Platform;
+  maxSteps: number;
+  maxReplans: number;
+  projectRules?: string;
+  projectMemory?: string;
+  retrievalEnabled: boolean;
+  retrievalLimit: number;
+  mcpManager?: McpManager;
+  critic?: (input: CriticInput) => Promise<CriticResult | null>;
+  checkpointStore?: CheckpointStore;
+  auditLog?: AuditLogPort;
+  traceRecorder?: TraceRecorder;
+  auditUser: string;
+  quota?: QuotaLimits;
+  initialHistory?: readonly ModelMessage[];
+}
+
+export class AgentRuntimeCore {
+  readonly sessionId: string;
+  readonly bus: RuntimeEventBus;
+  readonly sandbox: Sandbox;
+  readonly registry: ToolRegistry;
+  readonly context: ContextEngine;
+  readonly provider: ModelProvider;
+  readonly artifacts: ArtifactRepository;
+  readonly patch: PatchEngine;
+  readonly codeIndex: CodeIndex;
+  private readonly artifactThresholdBytes: number;
+  private readonly subagentProvider: ModelProvider | undefined;
+  private readonly approval: ApprovalHandler;
+  private readonly askUserHandler: AskUserHandler | undefined;
+  private readonly policyMode: PolicyMode;
+  private readonly platform: NodeJS.Platform | undefined;
+  private readonly maxSteps: number;
+  private readonly maxReplans: number;
+  private readonly projectRules: string | undefined;
+  private readonly projectMemory: string | undefined;
+  private readonly retrievalEnabled: boolean;
+  private readonly retrievalLimit: number;
+  private readonly activatedTools = new Set<string>();
+  private readonly mcpManager: McpManager | undefined;
+  private readonly critic: ((input: CriticInput) => Promise<CriticResult | null>) | undefined;
+  private providerStatusKey = '';
+  private readonly checkpointStore?: CheckpointStore;
+  private readonly approvalRemember = new Map<string, boolean>();
+  private readonly auditLog: AuditLogPort | undefined;
+  private readonly traceRecorder: TraceRecorder | undefined;
+  private readonly auditUser: string;
+  private readonly quota: QuotaLimits | undefined;
+  private readonly toolExecutor: ToolExecutionService;
+  private sessionToolCalls = 0;
+  private sessionUsage: Usage = { inputTokens: 0, outputTokens: 0 };
+  private readonly history: ModelMessage[] = [];
+  private todo: TodoItem[] = [];
+  private state: SessionState = 'idle';
+  private lastBudget: BudgetSnapshot;
+
+  constructor(deps: AgentRuntimeDeps) {
+    this.sessionId = deps.sessionId;
+    if (deps.initialHistory && deps.initialHistory.length > 0) {
+      this.history.push(...deps.initialHistory.map((message) => ({ ...message })));
+    }
+    this.bus = deps.bus;
+    this.sandbox = deps.sandbox;
+    this.registry = deps.registry;
+    this.context = deps.context;
+    this.provider = deps.provider;
+    this.artifacts = deps.artifacts;
+    this.artifactThresholdBytes = deps.artifactThresholdBytes;
+    this.patch = deps.patch;
+    this.codeIndex = deps.codeIndex;
+    this.subagentProvider = deps.subagentProvider;
+    this.approval = deps.approval;
+    this.askUserHandler = deps.askUser;
+    this.policyMode = deps.policyMode;
+    this.platform = deps.platform;
+    this.maxSteps = deps.maxSteps;
+    this.maxReplans = deps.maxReplans;
+    this.projectRules = deps.projectRules;
+    this.projectMemory = deps.projectMemory;
+    this.retrievalEnabled = deps.retrievalEnabled;
+    this.retrievalLimit = deps.retrievalLimit;
+    this.mcpManager = deps.mcpManager;
+    this.critic = deps.critic;
+    this.checkpointStore = deps.checkpointStore;
+    this.auditLog = deps.auditLog;
+    this.traceRecorder = deps.traceRecorder;
+    this.auditUser = deps.auditUser;
+    this.quota = deps.quota;
+    this.lastBudget = { used: 0, limit: this.context.limitTokens, compacted: false };
+    this.toolExecutor = new ToolExecutionService({
+      registry: this.registry,
+      sandbox: this.sandbox,
+      artifacts: this.artifacts,
+      parallelTools: this.provider.capabilities?.parallelTools ?? true,
+      policyMode: this.policyMode,
+      platform: this.platform,
+      approval: this.approval,
+      approvalRemember: this.approvalRemember,
+      artifactThresholdBytes: this.artifactThresholdBytes,
+      emit: (type, data) => this.emit(type, data),
+      setState: (state) => this.setState(state),
+      pushHistory: (message) => this.history.push(message),
+    });
+  }
+
+  get events() {
+    return this.bus.all();
+  }
+
+  get currentState(): SessionState {
+    return this.state;
+  }
+
+  get todos(): readonly TodoItem[] {
+    return this.todo;
+  }
+
+  async close(): Promise<void> {
+    this.mcpManager?.close();
+    try {
+      await this.sandbox.close?.();
+    } catch (err) {
+      console.error('[loom] 关闭沙箱失败:', err instanceof Error ? err.message : err);
+    }
+    await this.bus.close();
+  }
+
+  /** 统一环境变量注入 API（F-05）：后续所有沙箱命令都会携带注入变量。 */
+  setEnv(key: string, value: string): void {
+    this.sandbox.setEnv(key, value);
+  }
+
+  undoLastEdit(): UndoResult {
+    const result = this.patch.undoLast();
+    this.emit('edit.undone', { restored: result.restored, skipped: result.skipped, mode: 'last' });
+    return result;
+  }
+
+  undoAllEdits(): UndoAllResult {
+    const result = this.patch.undoAll();
+    this.emit('edit.undone', { restored: result.restored, skipped: result.skipped, mode: 'all' });
+    return result;
+  }
+
+  /** 拒绝单个变更 hunk（设计 7.6 的 hunk 级审阅），返回回滚后的 diff 摘要。 */
+  async rejectHunk(file: string, hunk: FileEditSummary['hunks'][number]): Promise<FileEditSummary> {
+    const change = await this.patch.rejectHunk(file, hunk);
+    this.emit('edit.rejected', {
+      file: change.path,
+      beforeHash: change.beforeHash,
+      afterHash: change.afterHash,
+    });
+    return change;
+  }
+
+  hasResumableSession(): boolean {
+    if (!this.checkpointStore) return false;
+    const checkpoint = this.checkpointStore.load(this.sessionId);
+    return checkpoint !== undefined && checkpoint.status !== 'completed';
+  }
+
+  discardCheckpoint(): void {
+    this.checkpointStore?.remove(this.sessionId);
+  }
+
+  async runTask(userText: string, opts: RunTaskOptions = {}): Promise<RunTaskResult> {
+    return this.runInternal(userText, opts, false);
+  }
+
+  async resumeTask(opts: RunTaskOptions = {}): Promise<RunTaskResult> {
+    return this.runInternal(undefined, opts, true);
+  }
+
+  private async runInternal(
+    userText: string | undefined,
+    opts: RunTaskOptions,
+    resume: boolean,
+  ): Promise<RunTaskResult> {
+    const startedAt = Date.now();
+    const runId = `${this.sessionId}-${startedAt}`;
+    const auditEvents: AnyLoomEvent[] = [];
+    const unsubscribeAudit =
+      this.auditLog || this.traceRecorder || this.critic
+        ? this.bus.subscribe((event) => {
+            if (event.seq > 0) auditEvents.push(event);
+          })
+        : undefined;
+    const maxSteps = opts.maxSteps ?? this.maxSteps;
+    const maxReplans = opts.maxReplans ?? this.maxReplans;
+    let replanAttempts = 0;
+    let todoReminders = 0;
+    const stallDetector = new TurnStallDetector();
+    const controller = new AbortController();
+    const onAbort = (): void => controller.abort();
+    if (opts.signal?.aborted) controller.abort();
+    else opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const usage: Usage = { inputTokens: 0, outputTokens: 0 };
+    let outcome: RunOutcome = 'max_steps';
+    let finalText = '';
+    let openCalls: PendingToolCall[] = [];
+
+    if (resume) {
+      const checkpoint = this.checkpointStore?.load(this.sessionId);
+      if (!checkpoint || checkpoint.status === 'completed') {
+        opts.signal?.removeEventListener('abort', onAbort);
+        const message = `没有可恢复的会话检查点: ${this.sessionId}`;
+        this.emit('error', { code: 'NO_CHECKPOINT', message, retryable: false });
+        this.setState('idle');
+        this.emit('turn.finished', { usage, durationMs: Date.now() - startedAt, outcome: 'error' });
+        unsubscribeAudit?.();
+        if (this.auditLog) {
+          this.auditLog.append(
+            buildAuditRecord({
+              sessionId: this.sessionId,
+              runId,
+              user: this.auditUser,
+              model: this.provider.name,
+              events: auditEvents,
+              startedAt,
+              durationMs: Date.now() - startedAt,
+              outcome: 'error',
+              usage,
+            }),
+          );
+        }
+        return { outcome: 'error', text: message, usage };
+      }
+      this.history.length = 0;
+      this.history.push(...checkpoint.messages);
+      this.todo = [...checkpoint.todo];
+      this.sessionUsage = { ...checkpoint.usage };
+      this.sessionToolCalls = this.history.reduce(
+        (sum, message) => sum + (message.toolCalls?.length ?? 0),
+        0,
+      );
+      openCalls = checkpoint.openCalls;
+    } else {
+      this.history.push({ role: 'user', content: userText ?? '' });
+    }
+
+    const projectRules =
+      this.projectRules !== undefined ? this.projectRules : await this.loadProjectRules();
+    const projectMemory =
+      this.projectMemory !== undefined ? this.projectMemory : await this.loadProjectMemory();
+    const skills = await this.loadProjectSkills();
+    const skillCatalog: ContextSkill[] = [...skills.values()].map((skill) => ({
+      name: skill.name,
+      description: skill.description,
+    }));
+    const taskReferences = opts.references ?? [];
+    if (this.mcpManager) {
+      try {
+        await this.mcpManager.connect();
+      } catch (err) {
+        console.error('[loom] MCP 初始化失败:', err instanceof Error ? err.message : err);
+      }
+    }
+    const toolCtx: ToolContext = {
+      workspace: this.sandbox.workspace,
+      sandbox: this.sandbox,
+      artifacts: this.artifacts,
+      patch: this.patch,
+      search: this.codeIndex,
+      spawnAgent: (input) =>
+        runSubagent(
+          {
+            registry: this.registry,
+            sandbox: this.sandbox,
+            artifacts: this.artifacts,
+            provider: this.provider,
+            ...(this.subagentProvider ? { subagentProvider: this.subagentProvider } : {}),
+          },
+          input,
+          controller.signal,
+        ),
+      askUser: (input) => this.requestUserAnswer(input, controller.signal),
+      listSkills: () => skillCatalog,
+      loadSkill: async (name) => skills.get(name) ?? null,
+      toolSearch: async (query) => {
+        const results: ToolSearchEntry[] = [];
+        for (const def of this.registry.searchDeferred(query)) {
+          this.activatedTools.add(def.name);
+          results.push({
+            name: def.name,
+            title: def.title,
+            description: def.description,
+            inputSchema: def.inputSchema,
+            kind: 'builtin',
+          });
+        }
+        if (this.mcpManager) {
+          const mcpTools = this.mcpManager.search(query);
+          if (mcpTools.length > 0) this.activatedTools.add('mcp_call');
+          for (const tool of mcpTools) {
+            results.push({
+              name: `mcp:${tool.server}/${tool.name}`,
+              title: `MCP ${tool.server}/${tool.name}`,
+              description: tool.description,
+              inputSchema: tool.inputSchema,
+              kind: 'mcp',
+              server: tool.server,
+              tool: tool.name,
+            });
+          }
+        }
+        return results;
+      },
+      mcpCall: async (server, tool, args) =>
+        this.mcpManager
+          ? this.mcpManager.callTool(server, tool, args)
+          : { ok: false, text: '当前会话未配置 MCP 服务器' },
+      signal: controller.signal,
+      setTodo: (items) => {
+        this.todo = items;
+        this.setState(this.state);
+      },
+    };
+
+    try {
+      if (resume && openCalls.length > 0) {
+        await this.toolExecutor.reconcileOpenCalls(openCalls, toolCtx);
+        openCalls = [];
+        this.persistCheckpoint('running', usage, openCalls);
+      } else if (!resume) {
+        this.persistCheckpoint('running', usage, openCalls);
+      }
+
+      for (let step = 0; step < maxSteps; step++) {
+        if (controller.signal.aborted) {
+          outcome = 'aborted';
+          break;
+        }
+        if (
+          this.quota?.maxDurationMs !== undefined &&
+          Date.now() - startedAt > this.quota.maxDurationMs
+        ) {
+          const reason = `运行时长配额超限：${Date.now() - startedAt}ms > ${this.quota.maxDurationMs}ms`;
+          this.emit('error', { code: 'QUOTA_EXCEEDED', message: reason, retryable: false });
+          outcome = 'error';
+          finalText = `配额超限：${reason}`;
+          break;
+        }
+
+        const snippets = opts.retrieval === false ? [] : opts.retrieval === true ? await this.collectSnippets(true) : await this.collectSnippets();
+        const capabilities = this.provider.capabilities;
+        const effectiveLimit =
+          capabilities && !capabilities.longContext
+            ? Math.min(this.context.limitTokens, capabilities.maxContextTokens)
+            : undefined;
+        const assembled = await this.context.assembleAsync({
+          history: this.history,
+          ...(effectiveLimit !== undefined ? { limitTokens: effectiveLimit } : {}),
+          ...(projectRules ? { projectRules } : {}),
+          ...(projectMemory ? { projectMemory } : {}),
+          ...(skillCatalog.length > 0 ? { skills: skillCatalog } : {}),
+          ...(this.todo.length > 0 ? { todo: this.todo } : {}),
+          ...(snippets.length > 0 ? { snippets } : {}),
+          ...(taskReferences.length > 0 ? { references: taskReferences } : {}),
+        });
+        this.lastBudget = assembled.budget;
+        if (assembled.budget.compacted) {
+          this.history.length = 0;
+          this.history.push(...assembled.persistent);
+        }
+        this.setState('thinking');
+        this.emit('budget.update', {
+          used: assembled.budget.used,
+          limit: assembled.budget.limit,
+          compacted: assembled.budget.compacted,
+          ...(assembled.budget.breakdown ? { breakdown: assembled.budget.breakdown } : {}),
+        });
+
+        const calls: ToolCall[] = [];
+        let assistantText = '';
+        let stopReason: 'end_turn' | 'tool_use' | 'max_tokens' = 'end_turn';
+        let stepUsage: Usage = { inputTokens: 0, outputTokens: 0 };
+
+        this.syncProviderStatus();
+        let providerFailure: unknown;
+        try {
+          for await (const event of this.provider.infer({
+            messages: assembled.messages,
+            tools: this.registry.specs(this.activatedTools),
+            signal: controller.signal,
+          })) {
+            if (controller.signal.aborted) break;
+            if (event.type === 'thinking') {
+              this.emit('model.thinking', { delta: event.delta });
+            } else if (event.type === 'text') {
+              if (this.state !== 'streaming') this.setState('streaming');
+              assistantText += event.delta;
+              this.emit('model.delta', { text: event.delta });
+            } else if (event.type === 'tool_use') {
+              calls.push(event.call);
+            } else if (event.type === 'done') {
+              stopReason = event.stopReason;
+              stepUsage = event.usage;
+            }
+          }
+        } catch (err) {
+          providerFailure = err;
+        }
+        if (providerFailure) {
+          const message = providerFailure instanceof Error ? providerFailure.message : String(providerFailure);
+          const status = this.provider.getStatus?.() ?? {
+            provider: this.provider.name,
+            degraded: true,
+            offline: true,
+            message: `模型服务不可用，已进入离线模式：${message}`,
+          };
+          this.emitProviderStatus({
+            provider: status.provider || this.provider.name,
+            degraded: true,
+            offline: true,
+            message: status.offline ? status.message : `模型服务不可用，已进入离线模式：${message}`,
+          });
+          this.emit('error', { code: 'MODEL_UNAVAILABLE', message, retryable: true });
+          outcome = 'error';
+          finalText = `模型服务不可用，已进入离线模式：${message}`;
+          break;
+        }
+        this.syncProviderStatus();
+
+        usage.inputTokens += stepUsage.inputTokens;
+        usage.outputTokens += stepUsage.outputTokens;
+
+        if (controller.signal.aborted) {
+          outcome = 'aborted';
+          break;
+        }
+
+        if (assistantText.length > 0 || calls.length > 0) {
+          const assistantMsg: ModelMessage = { role: 'assistant', content: assistantText };
+          if (calls.length > 0) assistantMsg.toolCalls = calls;
+          this.history.push(assistantMsg);
+        }
+
+        const tokenQuotaError = quotaExceeded(this.quota, {
+          tokens:
+            this.sessionUsage.inputTokens +
+            this.sessionUsage.outputTokens +
+            usage.inputTokens +
+            usage.outputTokens,
+          toolCalls: 0,
+          durationMs: 0,
+        });
+        if (tokenQuotaError) {
+          for (const call of calls) {
+            const processed = this.toolExecutor.processRejectedCall(
+              call,
+              `配额超限，未执行: ${tokenQuotaError}`,
+            );
+            this.history.push({
+              role: 'tool',
+              toolCallId: call.callId,
+              name: call.tool,
+              content: processed.observation,
+            });
+          }
+          this.emit('error', { code: 'QUOTA_EXCEEDED', message: tokenQuotaError, retryable: false });
+          outcome = 'error';
+          finalText = `配额超限：${tokenQuotaError}`;
+          break;
+        }
+
+        if (calls.length === 0 || stopReason !== 'tool_use') {
+          const pendingTodo = this.todo.some((item) => item.status !== 'done');
+          if (pendingTodo && todoReminders < 1) {
+            todoReminders++;
+            this.history.push({
+              role: 'system',
+              content:
+                '[任务验收] 计划中仍有未完成项。请确认是否已完成：若已完成请更新 todo；若未完成请继续执行；若需要用户决策请提问。',
+            });
+            this.emit('task.replan', { reason: 'pending_todo', detail: '结束回合时仍有未完成 todo' });
+            this.persistCheckpoint('running', usage, openCalls);
+            continue;
+          }
+          finalText = assistantText;
+          outcome = 'completed';
+          break;
+        }
+
+        if (
+          this.quota?.maxToolCalls !== undefined &&
+          this.sessionToolCalls + calls.length > this.quota.maxToolCalls
+        ) {
+          const reason = `工具调用配额超限：${this.sessionToolCalls + calls.length} > ${this.quota.maxToolCalls}`;
+          for (const call of calls) {
+            const processed = this.toolExecutor.processRejectedCall(
+              call,
+              `配额超限，未执行: ${reason}`,
+            );
+            this.history.push({
+              role: 'tool',
+              toolCallId: call.callId,
+              name: call.tool,
+              content: processed.observation,
+            });
+          }
+          this.emit('error', { code: 'QUOTA_EXCEEDED', message: reason, retryable: false });
+          outcome = 'error';
+          finalText = `配额超限：${reason}`;
+          break;
+        }
+        this.sessionToolCalls += calls.length;
+
+        openCalls = await this.toolExecutor.buildPendingCalls(calls);
+        this.persistCheckpoint('running', usage, openCalls);
+        const results = await this.toolExecutor.processToolCalls(calls, toolCtx, controller.signal);
+        for (const call of calls) {
+          const processed = results.get(call.callId);
+          if (!processed) continue;
+          this.history.push({
+            role: 'tool',
+            toolCallId: call.callId,
+            name: call.tool,
+            content: processed.observation,
+          });
+        }
+        openCalls = [];
+        this.persistCheckpoint('running', usage, openCalls);
+
+        let resultJoined = '';
+        let errorSignature = '';
+        for (const call of calls) {
+          const result = results.get(call.callId)?.result;
+          if (!result) continue;
+          const contentText = result.content.map((block) => block.text).join('');
+          resultJoined += `${result.ok}:${result.summary}:${contentText.length}:${contentText.slice(0, 120)}|`;
+          if (!result.ok) errorSignature += `${result.summary.slice(0, 80)}|`;
+        }
+        const toolSignature = calls
+          .map((call) => `${call.tool}:${stableStringify(call.input)}`)
+          .sort()
+          .join('|');
+        const roundSignature = `${toolSignature}=>${resultJoined}`;
+        const stall = stallDetector.recordRound(roundSignature, errorSignature);
+        if (stall.stalled) {
+          if (replanAttempts < maxReplans) {
+            replanAttempts++;
+            stallDetector.resetAfterReplan();
+            this.history.push({
+              role: 'system',
+              content: `[任务重规划] 检测到${stall.reason}。请停止重复相同调用，换一种方案或向用户提问；若继续重复将终止任务。`,
+            });
+            this.emit('task.replan', { reason: stall.code, detail: stall.reason });
+            this.persistCheckpoint('running', usage, openCalls);
+            continue;
+          }
+          outcome = 'stalled';
+          finalText = `任务陷入停滞：${stall.reason}`;
+          this.emit('error', { code: 'TASK_STALLED', message: stall.reason, retryable: false });
+          break;
+        }
+      }
+      if (outcome === 'completed') {
+        await this.runCritic(auditEvents, outcome, finalText);
+      }
+    } catch (err) {
+      outcome = 'error';
+      const message = err instanceof Error ? err.message : String(err);
+      finalText = finalText || message;
+      this.emit('error', { code: 'RUNTIME_ERROR', message, retryable: false });
+    } finally {
+      opts.signal?.removeEventListener('abort', onAbort);
+      this.sessionUsage = addUsage(this.sessionUsage, usage);
+      if (outcome === 'completed') {
+        this.checkpointStore?.remove(this.sessionId);
+      } else {
+        this.persistCheckpoint(outcome, { inputTokens: 0, outputTokens: 0 }, openCalls);
+      }
+      this.setState('idle');
+      this.emit('turn.finished', {
+        usage,
+        durationMs: Date.now() - startedAt,
+        outcome,
+      });
+      unsubscribeAudit?.();
+      if (this.auditLog) {
+        this.auditLog.append(
+          buildAuditRecord({
+            sessionId: this.sessionId,
+            runId,
+            user: this.auditUser,
+            model: this.provider.name,
+            events: auditEvents,
+            startedAt,
+            durationMs: Date.now() - startedAt,
+            outcome,
+            usage,
+          }),
+        );
+      }
+      if (this.traceRecorder) {
+        try {
+          this.traceRecorder.record(auditEvents, {
+            sessionId: this.sessionId,
+            model: this.provider.name,
+            platform: this.platform ?? process.platform,
+            sandboxTier: this.sandbox.tier,
+            mode: this.policyMode,
+          });
+        } catch (err) {
+          console.error('[loom] trace 写入失败:', err instanceof Error ? err.message : err);
+        }
+      }
+    }
+
+    return { outcome, text: finalText, usage };
+  }
+
+  private async requestUserAnswer(
+    input: { question: string; options?: string[]; callId?: string },
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    if (!this.askUserHandler) return null;
+    const callId = input.callId ?? `ask-${Date.now()}`;
+    const options = input.options ?? [];
+    this.setState('awaiting_user');
+    this.emit('question.request', { callId, question: input.question, options });
+    try {
+      if (signal.aborted) return null;
+      const answer = await new Promise<string | null>((resolve) => {
+        let settled = false;
+        const finish = (value: string | null): void => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        };
+        const onAbort = (): void => finish(null);
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          Promise.resolve(
+            this.askUserHandler!({ callId, question: input.question, options }),
+          )
+            .then(finish)
+            .catch(() => finish(null));
+        } catch {
+          finish(null);
+        }
+      });
+      return answer === null ? null : answer.trim();
+    } finally {
+      if (!signal.aborted) this.setState('tool_running');
+    }
+  }
+
+  private emitProviderStatus(status: ProviderStatus): void {
+    const key = JSON.stringify(status);
+    if (key === this.providerStatusKey) return;
+    this.providerStatusKey = key;
+    this.emit('provider.status', status);
+  }
+
+  private syncProviderStatus(): void {
+    const status = this.provider.getStatus?.();
+    if (!status) return;
+    if (!status.degraded && !status.offline && this.providerStatusKey === '') {
+      this.providerStatusKey = JSON.stringify(status);
+      return;
+    }
+    this.emitProviderStatus(status);
+  }
+
+  private async runCritic(events: readonly AnyLoomEvent[], outcome: RunOutcome, finalText: string): Promise<void> {
+    if (!this.critic || outcome !== 'completed') return;
+    const files = new Set<string>();
+    const parts: string[] = [];
+    for (const event of events) {
+      if (event.type !== 'edit.proposed') continue;
+      const data = event.data as {
+        file?: string;
+        hunks?: Array<{ lines?: Array<{ kind: string; text: string }> }>;
+      };
+      if (typeof data.file !== 'string' || data.file.length === 0) continue;
+      files.add(data.file);
+      const lines = (data.hunks ?? [])
+        .flatMap((hunk) => hunk.lines ?? [])
+        .map((line) => `${line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}${line.text}`);
+      if (lines.length > 0) parts.push(`### ${data.file}\n${lines.slice(0, 160).join('\n')}`);
+    }
+    if (files.size === 0) return;
+    try {
+      const review = await this.critic({
+        files: [...files],
+        diffSummary: parts.join('\n\n').slice(0, 6000),
+        outcome,
+        finalText,
+      });
+      if (!review) return;
+      this.emit('critic.review', {
+        ok: review.ok,
+        summary: review.summary,
+        issues: review.issues,
+        files: [...files],
+      });
+    } catch (err) {
+      console.error('[loom] Critic 审阅失败:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  private async loadProjectMemory(): Promise<string | undefined> {
+    try {
+      const file = await this.sandbox.workspace.readText('.loom/memory.md');
+      const trimmed = file.text.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async loadProjectRules(): Promise<string | undefined> {
+    for (const candidate of ['.loom/rules', '.loom/rules.md']) {
+      try {
+        const file = await this.sandbox.workspace.readText(candidate);
+        const trimmed = file.text.trim();
+        if (trimmed.length > 0) return trimmed;
+      } catch {
+        // 文件不存在或不可读时尝试下一个候选。
+      }
+    }
+    return undefined;
+  }
+
+  /** 发现项目技能（.trae/skills 与 .loom/skills）：目录注入上下文，正文由 skill 工具按需加载。 */
+  private async loadProjectSkills(): Promise<Map<string, LoadedSkill>> {
+    const result = new Map<string, LoadedSkill>();
+    for (const rootDir of ['.trae/skills', '.loom/skills']) {
+      const entries = await this.sandbox.workspace.listDir(rootDir).catch(() => null);
+      if (!entries) continue;
+      for (const entry of entries) {
+        if (entry.kind !== 'dir') continue;
+        const skillFile = `${rootDir}/${entry.name}/SKILL.md`;
+        try {
+          const file = await this.sandbox.workspace.readText(skillFile);
+          const parsed = parseSkillDocument(file.text, entry.name);
+          if (isSensitiveSkillName(parsed.name) || result.has(parsed.name)) continue;
+          const references: string[] = [];
+          try {
+            const refEntries = await this.sandbox.workspace.listDir(`${rootDir}/${entry.name}/references`);
+            for (const ref of refEntries) {
+              if (ref.kind === 'file' && /\.(md|txt)$/i.test(ref.name)) {
+                references.push(`${rootDir}/${entry.name}/references/${ref.name}`);
+              }
+            }
+          } catch {
+            // 没有 references 目录时忽略。
+          }
+          result.set(parsed.name, {
+            name: parsed.name,
+            description: parsed.description,
+            content: file.text,
+            references,
+            path: skillFile,
+          });
+        } catch {
+          // SKILL.md 不存在或不可读时跳过该技能目录。
+        }
+      }
+    }
+    return result;
+  }
+
+  private async collectSnippets(enabled: boolean = this.retrievalEnabled): Promise<ContextSnippet[]> {
+    if (!enabled || this.retrievalLimit <= 0) return [];
+    let query = '';
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const message = this.history[i]!;
+      if (message.role === 'user') {
+        query = message.content.trim();
+        break;
+      }
+    }
+    if (query.length === 0) return [];
+    try {
+      const results = await this.codeIndex.search(query.slice(0, 800), { limit: this.retrievalLimit });
+      return results.map((item) => ({
+        path: item.path,
+        startLine: item.startLine,
+        endLine: item.endLine,
+        symbol: item.symbol,
+        text: item.text,
+      }));
+    } catch (err) {
+      console.error('[loom] 自动检索片段失败，跳过 S3 注入:', err instanceof Error ? err.message : err);
+      return [];
+    }
+  }
+
+  private persistCheckpoint(
+    status: CheckpointStatus,
+    localUsage: Usage,
+    openCalls: PendingToolCall[],
+  ): void {
+    if (!this.checkpointStore) return;
+    this.checkpointStore.save({
+      version: 1,
+      sessionId: this.sessionId,
+      updatedAt: Date.now(),
+      messages: [...this.history],
+      todo: [...this.todo],
+      openCalls,
+      usage: addUsage(this.sessionUsage, localUsage),
+      eventSeq: this.bus.lastSeq,
+      status,
+    });
+  }
+
+  private emit<T extends EventType>(type: T, data: EventMap[T]): void {
+    this.bus.append(this.sessionId, type, data);
+  }
+
+  private setState(state: SessionState): void {
+    this.state = state;
+    this.emit('session.state', {
+      state,
+      todo: this.todo,
+      budget: this.lastBudget,
+    });
+  }
+}
+

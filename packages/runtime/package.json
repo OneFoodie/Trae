@@ -1,0 +1,20 @@
+{
+  "name": "@loom/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@loom/context": "*",
+    "@loom/indexer": "*",
+    "@loom/patch": "*",
+    "@loom/protocol": "*",
+    "@loom/sandbox": "*",
+    "@loom/tools": "*"
+  },
+  "devDependencies": {
+    "@loom/gateway": "*"
+  }
+}

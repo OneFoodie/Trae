@@ -1,0 +1,24 @@
+{
+  "name": "loom",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "node --import tsx --test",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "demo": "tsx apps/cli/src/index.ts --repo examples/sample-repo --prompt \"解释 @src/auth.ts 中的函数做什么\"",
+    "demo:summary": "tsx apps/cli/src/demo-summary.ts",
+    "eval": "tsx evals/run.ts",
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File ./start-loom.ps1",
+    "release:desktop": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-desktop-release.ps1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

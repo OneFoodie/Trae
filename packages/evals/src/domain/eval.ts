@@ -1,0 +1,131 @@
+import type { MockTurn } from '@loom/gateway';
+import type { ModelProvider } from '@loom/protocol';
+
+export type EvalCategory = 'bugfix' | 'feature' | 'refactor' | 'negative';
+
+export interface EvalVerify {
+  fileContains?: Record<string, string[]>;
+  fileNotContains?: Record<string, string[]>;
+  unchangedFiles?: string[];
+  expectNoEdits?: boolean;
+  command?: { command: string; expectExitCode?: number };
+}
+
+export interface EvalCase {
+  id: string;
+  category: EvalCategory;
+  description?: string;
+  prompt: string;
+  initialFiles: Record<string, string>;
+  mockScript?: MockTurn[];
+  verify: EvalVerify;
+}
+
+export interface EvalCheck {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface EvalMetrics {
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  toolCalls: number;
+  edits: number;
+  outcome: string;
+}
+
+export interface EvalCaseResult {
+  id: string;
+  category: EvalCategory;
+  passed: boolean;
+  checks: EvalCheck[];
+  metrics: EvalMetrics;
+}
+
+export interface EvalSuiteSummary {
+  total: number;
+  passed: number;
+  passRate: number;
+  avgDurationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  toolCalls: number;
+  edits: number;
+}
+
+export interface EvalSuiteResult {
+  suiteName: string;
+  startedAt: number;
+  cases: EvalCaseResult[];
+  summary: EvalSuiteSummary;
+}
+
+export interface RunCaseOptions {
+  providerFactory?: (caseDef: EvalCase) => ModelProvider;
+  maxSteps?: number;
+  keepWorkspace?: boolean;
+  /** Prompt 契约版本（用于 Prompt 回归/灰度对比）。 */
+  promptVersion?: string;
+}
+
+export interface RunSuiteOptions extends RunCaseOptions {
+  onCase?: (result: EvalCaseResult) => void;
+}
+
+export interface EvalComparison {
+  passRateDelta: number;
+  avgDurationDeltaMs: number;
+  tokenDelta: number;
+  regressions: string[];
+  improvements: string[];
+}
+
+/** A/B 对比两次评测运行：通过率/成本/时延差值与逐用例回退/改进。 */
+export function compareSuites(baseline: EvalSuiteResult, candidate: EvalSuiteResult): EvalComparison {
+  const baseById = new Map(baseline.cases.map((c) => [c.id, c]));
+  const regressions: string[] = [];
+  const improvements: string[] = [];
+  for (const item of candidate.cases) {
+    const prev = baseById.get(item.id);
+    if (!prev) continue;
+    if (prev.passed && !item.passed) regressions.push(item.id);
+    if (!prev.passed && item.passed) improvements.push(item.id);
+  }
+  const baseTokens = baseline.summary.inputTokens + baseline.summary.outputTokens;
+  const candTokens = candidate.summary.inputTokens + candidate.summary.outputTokens;
+  return {
+    passRateDelta: candidate.summary.passRate - baseline.summary.passRate,
+    avgDurationDeltaMs: candidate.summary.avgDurationMs - baseline.summary.avgDurationMs,
+    tokenDelta: candTokens - baseTokens,
+    regressions,
+    improvements,
+  };
+}
+
+export function formatSuiteResult(result: EvalSuiteResult): string {
+  const lines = result.cases.map(
+    (item) =>
+      `${item.passed ? 'PASS' : 'FAIL'} ${item.id} [${item.category}] ` +
+      `tools=${item.metrics.toolCalls} edits=${item.metrics.edits} ` +
+      `tokens=${item.metrics.inputTokens + item.metrics.outputTokens} ${item.metrics.durationMs}ms` +
+      (item.passed ? '' : `\n  - ${item.checks.filter((c) => !c.passed).map((c) => `${c.name}(${c.detail})`).join('; ')}`),
+  );
+  const s = result.summary;
+  lines.push(
+    `\n[summary] suite=${result.suiteName} passed=${s.passed}/${s.total} passRate=${(s.passRate * 100).toFixed(1)}% ` +
+      `avgDuration=${s.avgDurationMs.toFixed(1)}ms tokens=${s.inputTokens + s.outputTokens} tools=${s.toolCalls} edits=${s.edits}`,
+  );
+  return lines.join('\n');
+}
+
+export function formatComparison(comparison: EvalComparison): string {
+  return [
+    `passRateDelta=${(comparison.passRateDelta * 100).toFixed(1)}%`,
+    `avgDurationDelta=${comparison.avgDurationDeltaMs.toFixed(1)}ms`,
+    `tokenDelta=${comparison.tokenDelta}`,
+    `regressions=${comparison.regressions.join(', ') || '无'}`,
+    `improvements=${comparison.improvements.join(', ') || '无'}`,
+  ].join(' | ');
+}

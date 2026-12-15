@@ -1,0 +1,17 @@
+{
+  "name": "@loom/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "loom": "./src/index.ts"
+  },
+  "dependencies": {
+    "@loom/context": "*",
+    "@loom/gateway": "*",
+    "@loom/indexer": "*",
+    "@loom/protocol": "*",
+    "@loom/runtime": "*",
+    "@loom/sandbox": "*"
+  }
+}

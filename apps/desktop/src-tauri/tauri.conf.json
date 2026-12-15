@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Loom",
+  "version": "0.1.0",
+  "identifier": "dev.loom.desktop",
+  "build": {
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../dist",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build && npm run build:bridge"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Loom · Coding Agent",
+        "width": 1400,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 640
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "publisher": "Loom",
+    "category": "DeveloperTool",
+    "shortDescription": "Loom AI 编码工作台",
+    "longDescription": "Loom 是本地优先的 AI 编码 Agent 工作台，提供代码检索、受控编辑、审批门、终端与可审计运行记录。",
+    "copyright": "Copyright © 2026 Loom",
+    "createUpdaterArtifacts": false,
+    "resources": ["resources/bridge/**/*"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "REPLACE_WITH_TAURI_UPDATER_PUBKEY",
+      "endpoints": ["https://releases.loom.dev/latest.json"],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

@@ -1,0 +1,63 @@
+import type { ToolResult, Usage } from '@loom/protocol';
+import type { ContextReference } from '@loom/context';
+
+export interface ProcessedToolResult {
+  result: ToolResult;
+  observation: string;
+}
+
+export interface ApprovalRequest {
+  callId: string;
+  tool: string;
+  input: Record<string, unknown>;
+  reason: string;
+}
+
+export interface ApprovalResult {
+  approved: boolean;
+  remember?: boolean;
+}
+
+export type ApprovalDecision = boolean | ApprovalResult;
+
+export type ApprovalHandler = (req: ApprovalRequest) => Promise<ApprovalDecision>;
+
+export interface QuestionRequest {
+  callId: string;
+  question: string;
+  options: string[];
+}
+
+/** 返回用户回答文本；返回 null 表示取消或超时未回答。 */
+export type AskUserHandler = (req: QuestionRequest) => Promise<string | null>;
+
+export interface CriticInput {
+  files: string[];
+  diffSummary: string;
+  outcome: string;
+  finalText: string;
+}
+
+export interface CriticResult {
+  ok: boolean;
+  summary: string;
+  issues: string[];
+}
+
+export interface RunTaskOptions {
+  signal?: AbortSignal;
+  maxSteps?: number;
+  maxReplans?: number;
+  /** 用户显式引用解析后的内容（@文件 / @目录 / #符号 / @git:staged）。 */
+  references?: readonly ContextReference[];
+  /** Classifier 判定是否启用 S3 自动检索（未设置时使用实例默认值）。 */
+  retrieval?: boolean;
+}
+
+export type RunOutcome = 'completed' | 'max_steps' | 'aborted' | 'error' | 'stalled';
+
+export interface RunTaskResult {
+  outcome: RunOutcome;
+  text: string;
+  usage: Usage;
+}

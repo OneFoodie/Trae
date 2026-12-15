@@ -1,0 +1,53 @@
+export const SUBAGENT_SYSTEM_PROMPT = `你是 Loom 的只读子代理 Explorer。你只能使用只读工具（read_file / list_dir / grep / search_code 等）探索代码，禁止修改文件或执行命令。
+完成任务后只输出一个 JSON 对象，格式：
+{"summary":"一句话结论","findings":[{"file":"路径","line":行号,"note":"结论"}],"risks":["风险或不确定项"]}`;
+
+export interface SubagentConclusion {
+  summary: string;
+  findings: Array<{ file: string; line?: number; note: string }>;
+  risks: string[];
+}
+
+export function normalizeConclusion(raw: Record<string, unknown>): SubagentConclusion {
+  const summary = typeof raw.summary === 'string' && raw.summary.trim().length > 0 ? raw.summary.trim() : '子代理完成';
+  const findings = Array.isArray(raw.findings)
+    ? raw.findings
+        .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object')
+        .map((item) => ({
+          file: typeof item.file === 'string' ? item.file : '',
+          ...(typeof item.line === 'number' ? { line: item.line } : {}),
+          note: typeof item.note === 'string' ? item.note : '',
+        }))
+    : [];
+  const risks = Array.isArray(raw.risks)
+    ? raw.risks.filter((item): item is string => typeof item === 'string')
+    : [];
+  return { summary, findings, risks };
+}
+
+export function parseSubagentConclusion(text: string): SubagentConclusion {
+  let trimmed = text.trim();
+  const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  if (fence) trimmed = fence[1]!.trim();
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return normalizeConclusion(parsed as Record<string, unknown>);
+    }
+  } catch {
+    // 继续尝试截取第一个 JSON 对象。
+  }
+  const first = trimmed.indexOf('{');
+  const last = trimmed.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed.slice(first, last + 1));
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return normalizeConclusion(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // 回退为纯文本 summary。
+    }
+  }
+  return { summary: trimmed.slice(0, 500) || '子代理未返回结论', findings: [], risks: [] };
+}

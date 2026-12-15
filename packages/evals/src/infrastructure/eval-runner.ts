@@ -1,0 +1,179 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { MockModelProvider } from '@loom/gateway';
+import type { ModelProvider } from '@loom/protocol';
+import { AgentRuntime } from '@loom/runtime';
+import { AProcessSandbox } from '@loom/sandbox';
+import type {
+  EvalCase,
+  EvalCaseResult,
+  EvalCheck,
+  EvalMetrics,
+  EvalSuiteResult,
+  EvalSuiteSummary,
+  RunCaseOptions,
+  RunSuiteOptions,
+} from '../domain/eval.ts';
+
+function normalize(text: string): string {
+  return text.replace(/\r\n/g, '\n');
+}
+
+/** 在隔离临时工作区运行单个评测用例并执行客观检查。 */
+export async function runCase(caseDef: EvalCase, opts: RunCaseOptions = {}): Promise<EvalCaseResult> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), `loom-eval-${caseDef.id}-`));
+  try {
+    for (const [rel, content] of Object.entries(caseDef.initialFiles)) {
+      const abs = path.join(root, ...rel.split('/'));
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, content, 'utf8');
+    }
+    const provider: ModelProvider =
+      opts.providerFactory?.(caseDef) ??
+      new MockModelProvider(caseDef.mockScript ?? [{ text: '（用例未提供脚本）', stopReason: 'end_turn' }]);
+    const runtime = new AgentRuntime({
+      workspaceRoot: root,
+      provider,
+      sessionId: `eval-${caseDef.id}`,
+      maxSteps: opts.maxSteps ?? 12,
+      ...(opts.promptVersion ? { promptVersion: opts.promptVersion } : {}),
+    });
+    const startedAt = Date.now();
+    let outcome = 'error';
+    let usage = { inputTokens: 0, outputTokens: 0 };
+    try {
+      const result = await runtime.runTask(caseDef.prompt);
+      outcome = result.outcome;
+      usage = result.usage;
+    } catch {
+      outcome = 'error';
+    }
+    const durationMs = Date.now() - startedAt;
+    const events = runtime.events;
+    const toolCalls = events.filter((e) => e.type === 'tool.call').length;
+    const edits = events.filter((e) => e.type === 'edit.proposed').length;
+
+    const checks: EvalCheck[] = [];
+    const verify = caseDef.verify;
+    for (const [rel, substrings] of Object.entries(verify.fileContains ?? {})) {
+      const abs = path.join(root, ...rel.split('/'));
+      let content: string | null = null;
+      try {
+        content = normalize(await fs.readFile(abs, 'utf8'));
+      } catch {
+        content = null;
+      }
+      for (const expected of substrings) {
+        const passed = content !== null && content.includes(expected);
+        checks.push({
+          name: `fileContains:${rel}:${expected}`,
+          passed,
+          detail: content === null ? '文件不存在' : passed ? '命中' : '未命中期望文本',
+        });
+      }
+    }
+    for (const [rel, substrings] of Object.entries(verify.fileNotContains ?? {})) {
+      const abs = path.join(root, ...rel.split('/'));
+      let content = '';
+      try {
+        content = normalize(await fs.readFile(abs, 'utf8'));
+      } catch {
+        content = '';
+      }
+      for (const forbidden of substrings) {
+        checks.push({
+          name: `fileNotContains:${rel}:${forbidden}`,
+          passed: !content.includes(forbidden),
+          detail: content.includes(forbidden) ? '仍包含禁止文本' : '已清除',
+        });
+      }
+    }
+    for (const rel of verify.unchangedFiles ?? []) {
+      const abs = path.join(root, ...rel.split('/'));
+      let content: string | null = null;
+      try {
+        content = normalize(await fs.readFile(abs, 'utf8'));
+      } catch {
+        content = null;
+      }
+      const expected = normalize(caseDef.initialFiles[rel] ?? '');
+      const passed = content !== null && content === expected;
+      checks.push({
+        name: `unchanged:${rel}`,
+        passed,
+        detail: passed ? '文件未改动' : '文件发生变化或缺失',
+      });
+    }
+    if (verify.expectNoEdits) {
+      checks.push({
+        name: 'expectNoEdits',
+        passed: edits === 0,
+        detail: edits === 0 ? '无编辑产生' : `产生了 ${edits} 次编辑`,
+      });
+    }
+    if (verify.command) {
+      const sandbox = new AProcessSandbox(root);
+      const res = await sandbox.exec(verify.command.command, { timeoutMs: 15_000 });
+      const expectedCode = verify.command.expectExitCode ?? 0;
+      checks.push({
+        name: `command:${verify.command.command.slice(0, 60)}`,
+        passed: res.exitCode === expectedCode,
+        detail: `exit=${res.exitCode ?? 'null'} (expected ${expectedCode})`,
+      });
+    }
+    if (checks.length === 0) {
+      checks.push({ name: 'outcome', passed: outcome === 'completed', detail: `outcome=${outcome}` });
+    }
+
+    return {
+      id: caseDef.id,
+      category: caseDef.category,
+      passed: checks.every((check) => check.passed),
+      checks,
+      metrics: {
+        durationMs,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        toolCalls,
+        edits,
+        outcome,
+      },
+    };
+  } finally {
+    if (!opts.keepWorkspace) await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+export async function runSuite(
+  suiteName: string,
+  cases: EvalCase[],
+  opts: RunSuiteOptions = {},
+): Promise<EvalSuiteResult> {
+  const startedAt = Date.now();
+  const results: EvalCaseResult[] = [];
+  for (const caseDef of cases) {
+    const result = await runCase(caseDef, opts);
+    results.push(result);
+    opts.onCase?.(result);
+  }
+  const passed = results.filter((result) => result.passed).length;
+  const total = results.length;
+  const sum = (pick: (result: EvalCaseResult) => number): number =>
+    results.reduce((acc, result) => acc + pick(result), 0);
+  return {
+    suiteName,
+    startedAt,
+    cases: results,
+    summary: {
+      total,
+      passed,
+      passRate: total === 0 ? 0 : passed / total,
+      avgDurationMs: total === 0 ? 0 : sum((r) => r.metrics.durationMs) / total,
+      inputTokens: sum((r) => r.metrics.inputTokens),
+      outputTokens: sum((r) => r.metrics.outputTokens),
+      toolCalls: sum((r) => r.metrics.toolCalls),
+      edits: sum((r) => r.metrics.edits),
+    },
+  };
+}
