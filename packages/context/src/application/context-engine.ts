@@ -69,6 +69,8 @@ export interface ContextAssemblyOptions {
   todo?: readonly TodoItem[];
   /** 可用技能目录（.trae/skills / .loom/skills 的 SKILL.md 名称与描述）。 */
   skills?: readonly ContextSkill[];
+  /** 手动触发压缩（/compact）：忽略水位阈值，把除最后一段外的历史压缩为摘要。 */
+  forceCompact?: boolean;
 }
 
 export interface ContextAssembly {
@@ -259,6 +261,9 @@ function fallbackSummary(dropped: ModelMessage[]): StructuredSummary {
     open: [],
     files: {},
     avoid: [],
+    commands: [],
+    failures: [],
+    nextSteps: [],
   };
 }
 
@@ -313,13 +318,18 @@ export class ContextEngine {
   readonly limitTokens: number;
   readonly contract: string;
   readonly compactAtRatio: number;
-  private readonly summarizer: StructuredSummarizer | undefined;
+  private summarizer: StructuredSummarizer | undefined;
 
   constructor(opts: ContextEngineOptions = {}) {
     this.limitTokens = opts.limitTokens ?? 180_000;
     this.contract = opts.contract ?? resolvePromptContract(opts.promptVersion).contract;
     this.compactAtRatio = Math.min(1, Math.max(0.1, opts.compactAtRatio ?? 0.85));
     this.summarizer = opts.summarizer;
+  }
+
+  /** 热更新摘要器（设置变更后下一条消息生效）。 */
+  setSummarizer(summarizer: StructuredSummarizer | undefined): void {
+    this.summarizer = summarizer;
   }
 
   /** 同步装配：不调用摘要模型（无异步），适用于单测或无需摘要的场景。 */
@@ -360,7 +370,7 @@ export class ContextEngine {
       return messages;
     };
     let used = build().reduce((sum, msg) => sum + estimateMessageTokens(msg), 0);
-    const threshold = Math.max(1, Math.floor(limit * this.compactAtRatio));
+    const threshold = opts.forceCompact ? 1 : Math.max(1, Math.floor(limit * this.compactAtRatio));
     while (used > threshold && segments.length > 1) {
       segments.shift();
       compacted = true;
@@ -423,7 +433,7 @@ export class ContextEngine {
       build().reduce((sum, message) => sum + estimateMessageTokens(message), 0);
 
     let used = calcUsed();
-    const threshold = Math.max(1, Math.floor(limit * this.compactAtRatio));
+    const threshold = opts.forceCompact ? 1 : Math.max(1, Math.floor(limit * this.compactAtRatio));
     const dropped: ModelMessage[] = [];
     while (used > threshold && segments.length > 1) {
       dropped.push(...segments.shift()!);

@@ -1,8 +1,10 @@
-import type { ReactNode } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import {
+  beginAppWindowDragTracking,
   closeAppWindow,
   minimizeAppWindow,
   toggleMaximizeAppWindow,
+  toggleTitlebarDoubleClickWindow,
 } from './window-controls';
 import { Icon } from './icons';
 
@@ -21,12 +23,31 @@ export function OnboardingFrame({
       <header
         className="titlebar onboarding-titlebar"
         data-tauri-drag-region
+        onMouseDown={(event: ReactMouseEvent) => {
+          beginAppWindowDragTracking(event);
+        }}
         onDoubleClick={(event) => {
-          if ((event.target as HTMLElement).closest('button')) return;
-          void toggleMaximizeAppWindow();
+          if ((event.target as HTMLElement).closest('button, input, textarea, select, a, [data-no-drag]')) return;
+          void toggleTitlebarDoubleClickWindow();
         }}
       >
         <div className="titlebar-left">
+          <span className="brand-badge" data-tauri-drag-region>
+            <Icon name="sparkle" size={12} />
+          </span>
+          <span className="brand-name" data-tauri-drag-region>
+            Loom
+          </span>
+          {badge && (
+            <>
+              <span className="titlebar-sep" />
+              <span className="onboarding-badge">{badge}</span>
+            </>
+          )}
+        </div>
+        <span data-tauri-drag-region />
+        <div className="titlebar-right">
+          {right}
           <div className="traffic">
             <button
               type="button"
@@ -50,21 +71,7 @@ export function OnboardingFrame({
               onClick={() => void toggleMaximizeAppWindow()}
             />
           </div>
-          <span className="brand-badge" data-tauri-drag-region>
-            <Icon name="sparkle" size={12} />
-          </span>
-          <span className="brand-name" data-tauri-drag-region>
-            Loom
-          </span>
-          {badge && (
-            <>
-              <span className="titlebar-sep" />
-              <span className="onboarding-badge">{badge}</span>
-            </>
-          )}
         </div>
-        <span data-tauri-drag-region />
-        <div className="titlebar-right">{right}</div>
       </header>
       <div className="onboarding-body">{children}</div>
     </div>

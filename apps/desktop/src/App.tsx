@@ -17,23 +17,29 @@ import {
   type ComposerEditorHandle,
   type McpOption,
   type SkillOption,
+  type SymbolOption,
 } from './ComposerEditor';
+import type { ComposerPayload } from '../shared/input-blocks';
 import { ContextMenu, type ContextMenuItem, type ContextMenuRequest } from './ContextMenu';
 import { AppDialogHost, confirmDialog, promptDialog } from './dialogs';
 import { LoginScreen } from './LoginScreen';
 import { OnboardingFrame } from './OnboardingFrame';
 import { WorkspacePicker } from './WorkspacePicker';
 import {
+  beginAppWindowDragTracking,
   closeAppWindow,
   isAppWindowMaximized,
   minimizeAppWindow,
+  subscribeWindowResize,
   toggleMaximizeAppWindow,
+  toggleTitlebarDoubleClickWindow,
 } from './window-controls';
 import { createTranslator } from './i18n.ts';
 import { DirectoryPicker } from './DirectoryPicker';
 import { GovernancePanel } from './GovernancePanel';
 import { Icon, type IconName } from './icons';
 import { DEFAULT_AGENTS, DEFAULT_AGENT_ID, type AgentProfile } from '../shared/agent-profiles';
+import { applyTheme } from './themes';
 import { MarkdownContent } from './MarkdownContent';
 import { SettingsPanel } from './SettingsPanel';
 import { highlightCodeLines, languageForPath } from './syntax';
@@ -95,7 +101,9 @@ type CardKind =
   | 'critic'
   | 'error'
   | 'summary'
-  | 'plan';
+  | 'plan'
+  | 'notice'
+  | 'subagent';
 
 interface UiCard {
   key: string;
@@ -107,7 +115,7 @@ interface UiCard {
   risk?: string;
   ok?: boolean;
   file?: string;
-  blocks?: Array<{ kind: string; value: string }>;
+  blocks?: Array<{ kind: string; value: string; label?: string }>;
   hunks?: DiffHunk[];
   options?: string[];
   issues?: string[];
@@ -115,6 +123,15 @@ interface UiCard {
   outcome?: string;
   todo?: TodoItem[];
   mode?: string;
+  retryable?: boolean;
+  seq?: number;
+  items?: Array<{ kind: string; label: string; detail: string }>;
+  subagentKind?: string;
+  subagentSteps?: number;
+  subagentTools?: Array<{ tool: string; ok: boolean; summary: string }>;
+  findings?: Array<{ file: string; line?: number; note: string }>;
+  risks?: string[];
+  conflicts?: string[];
 }
 
 type SidebarTab = 'explorer' | 'search' | 'git' | 'sessions';
@@ -358,6 +375,53 @@ function formatSessionTime(ts: number): string {
   return `${month}-${day} ${hour}:${minute}`;
 }
 
+function formatTokenCount(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
+function formatCost(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '¥0.00';
+  return `¥${value < 0.01 ? value.toFixed(4) : value.toFixed(2)}`;
+}
+
+/** 草稿 token 粗估：CJK 按 ~1 字/token，其余按 4 字符/token。 */
+function estimateDraftTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const ch of text) {
+    if (/[\u3000-\u9fff\uff00-\uffef]/.test(ch)) cjk += 1;
+    else other += 1;
+  }
+  return Math.ceil(cjk + other / 4);
+}
+
+function recentFilesKey(workspaceRoot: string | null | undefined): string {
+  return `loom.recentFiles:${workspaceRoot ?? ''}`;
+}
+
+function loadRecentFiles(workspaceRoot: string | null | undefined): string[] {
+  try {
+    const raw = window.localStorage.getItem(recentFilesKey(workspaceRoot));
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string').slice(0, 20) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentFiles(workspaceRoot: string | null | undefined, files: string[]): void {
+  try {
+    window.localStorage.setItem(recentFilesKey(workspaceRoot), JSON.stringify(files.slice(0, 20)));
+  } catch {
+    // 本地存储不可用时忽略
+  }
+}
+
 function gitStatusMeta(status: GitChangeStatus): { letter: string; label: string } {
   switch (status) {
     case 'added':
@@ -412,240 +476,358 @@ function parseDiffRows(diff: string): DiffRow[] {
   return rows;
 }
 
-function deriveCards(events: LoomEvent[]): UiCard[] {
-  const cards: UiCard[] = [];
-  let textBuf = '';
-  let thinkBuf = '';
-  let planIndex = -1;
-  const toolIndex = new Map<string, number>();
-  const flushText = (): void => {
-    if (textBuf.length > 0) {
-      cards.push({ key: `txt-${cards.length}`, kind: 'assistant', text: textBuf });
-      textBuf = '';
-    }
+interface CardProjector {
+  cards: UiCard[];
+  eventIndex: number;
+  toolIndex: Map<string, number>;
+  planIndex: number;
+  openTextIndex: number | null;
+  openThinkIndex: number | null;
+}
+
+function createCardProjector(): CardProjector {
+  return {
+    cards: [],
+    eventIndex: 0,
+    toolIndex: new Map(),
+    planIndex: -1,
+    openTextIndex: null,
+    openThinkIndex: null,
   };
-  const flushThink = (): void => {
-    if (thinkBuf.length > 0) {
-      cards.push({ key: `think-${cards.length}`, kind: 'thinking', text: thinkBuf });
-      thinkBuf = '';
-    }
+}
+
+function closeStreams(state: CardProjector): void {
+  state.openTextIndex = null;
+  state.openThinkIndex = null;
+}
+
+function projectEvent(state: CardProjector, ev: LoomEvent): void {
+  const i = state.eventIndex++;
+  const d = ev.data ?? {};
+  const cards = state.cards;
+  const push = (card: UiCard): number => {
+    cards.push(card);
+    return cards.length - 1;
   };
-  for (let i = 0; i < events.length; i++) {
-    const ev = events[i]!;
-    const d = ev.data ?? {};
-    switch (ev.type) {
-      case 'user.message': {
-        flushText();
-        flushThink();
-        const rawBlocks = Array.isArray(d.blocks) ? (d.blocks as unknown[]) : [];
-        const blocks = rawBlocks.filter(
-          (block): block is { kind: string; value: string } =>
-            block !== null &&
-            typeof block === 'object' &&
-            typeof (block as { kind?: unknown }).kind === 'string' &&
-            typeof (block as { value?: unknown }).value === 'string',
-        );
-        const text = typeof d.displayText === 'string' ? d.displayText : String(d.text ?? '');
-        cards.push({
-          key: `u-${i}`,
-          kind: 'user',
-          text,
-          ...(blocks.length > 0 ? { blocks } : {}),
-          ...(typeof d.agentName === 'string' && d.agentName.length > 0 && d.agentId !== DEFAULT_AGENT_ID
-            ? { mode: d.agentName }
-            : {}),
-        });
-        break;
+  switch (ev.type) {
+    case 'user.message': {
+      closeStreams(state);
+      const rawBlocks = Array.isArray(d.blocks) ? (d.blocks as unknown[]) : [];
+      const blocks = rawBlocks.filter(
+        (block): block is { kind: string; value: string; label?: string } =>
+          block !== null &&
+          typeof block === 'object' &&
+          typeof (block as { kind?: unknown }).kind === 'string' &&
+          typeof (block as { value?: unknown }).value === 'string',
+      );
+      const text = typeof d.displayText === 'string' ? d.displayText : String(d.text ?? '');
+      push({
+        key: `u-${i}`,
+        kind: 'user',
+        text,
+        ...(typeof ev.seq === 'number' ? { seq: ev.seq } : {}),
+        ...(blocks.length > 0 ? { blocks } : {}),
+        ...(typeof d.agentName === 'string' && d.agentName.length > 0 && d.agentId !== DEFAULT_AGENT_ID
+          ? { mode: d.agentName }
+          : {}),
+      });
+      break;
+    }
+    case 'skill.loaded':
+      closeStreams(state);
+      push({
+        key: `sk-${i}`,
+        kind: 'skill',
+        ok: d.ok === true,
+        title: `Skill · ${String(d.name ?? '')}`,
+        text:
+          d.ok === true
+            ? `已加载技能正文${typeof d.chars === 'number' ? `（${d.chars} 字符）` : ''}${
+                typeof d.description === 'string' && d.description ? ` · ${d.description}` : ''
+              }`
+            : `加载失败：${String(d.error ?? '')}`,
+      });
+      break;
+    case 'mcp.selected':
+      closeStreams(state);
+      push({
+        key: `mc-${i}`,
+        kind: 'mcp',
+        ok: d.ok === true,
+        title: `MCP · ${String(d.name ?? '')}`,
+        text:
+          d.ok === true
+            ? `已选择 MCP 服务器（${String(d.transport ?? 'stdio')}${
+                typeof d.tools === 'number' ? ` · ${d.tools} 个工具` : ''
+              }），运行时按需调用其工具`
+            : `不可用：${String(d.error ?? '')}`,
+      });
+      break;
+    case 'model.thinking': {
+      const delta = String(d.delta ?? '');
+      if (!delta) break;
+      state.openTextIndex = null;
+      if (state.openThinkIndex === null) {
+        state.openThinkIndex = push({ key: `think-${cards.length}`, kind: 'thinking', text: delta });
+      } else {
+        const idx = state.openThinkIndex;
+        const current = cards[idx]!;
+        cards[idx] = { ...current, text: `${current.text ?? ''}${delta}` };
       }
-      case 'skill.loaded':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `sk-${i}`,
-          kind: 'skill',
-          ok: d.ok === true,
-          title: `Skill · ${String(d.name ?? '')}`,
-          text:
-            d.ok === true
-              ? `已加载技能正文${typeof d.chars === 'number' ? `（${d.chars} 字符）` : ''}${
-                  typeof d.description === 'string' && d.description ? ` · ${d.description}` : ''
-                }`
-              : `加载失败：${String(d.error ?? '')}`,
-        });
-        break;
-      case 'mcp.selected':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `mc-${i}`,
-          kind: 'mcp',
-          ok: d.ok === true,
-          title: `MCP · ${String(d.name ?? '')}`,
-          text:
-            d.ok === true
-              ? `已选择 MCP 服务器（${String(d.transport ?? 'stdio')}），运行时按需调用其工具`
-              : `不可用：${String(d.error ?? '')}`,
-        });
-        break;
-      case 'model.thinking':
-        flushText();
-        thinkBuf += String(d.delta ?? '');
-        break;
-      case 'model.delta':
-        flushThink();
-        textBuf += String(d.text ?? '');
-        break;
-      case 'tool.call':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `tc-${i}`,
-          kind: 'tool',
-          callId: String(d.callId ?? ''),
-          tool: String(d.tool ?? ''),
-          risk: String(d.risk ?? ''),
-          input: d.input,
-          title: JSON.stringify(d.input ?? {}).slice(0, 120),
-          text: '运行中…',
-        });
-        toolIndex.set(String(d.callId ?? ''), cards.length - 1);
-        break;
-      case 'tool.result': {
-        const idx = toolIndex.get(String(d.callId ?? ''));
-        if (idx !== undefined) {
-          cards[idx] = {
-            ...cards[idx]!,
-            ok: d.ok === true,
-            text: String(d.summary ?? ''),
-          };
-        } else {
-          cards.push({
-            key: `tr-${i}`,
-            kind: 'tool',
-            ok: d.ok === true,
-            text: String(d.summary ?? ''),
-          });
-        }
-        break;
+      break;
+    }
+    case 'model.delta': {
+      const delta = String(d.text ?? '');
+      if (!delta) break;
+      state.openThinkIndex = null;
+      if (state.openTextIndex === null) {
+        state.openTextIndex = push({ key: `txt-${cards.length}`, kind: 'assistant', text: delta });
+      } else {
+        const idx = state.openTextIndex;
+        const current = cards[idx]!;
+        cards[idx] = { ...current, text: `${current.text ?? ''}${delta}` };
       }
-      case 'edit.proposed':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `ed-${i}`,
-          kind: 'edit',
-          callId: String(d.callId ?? ''),
-          file: String(d.file ?? ''),
-          title: `${String(d.beforeHash ?? '').slice(0, 7)} → ${String(d.afterHash ?? '').slice(0, 7)}`,
-          hunks: (d.hunks as DiffHunk[]) ?? [],
-        });
-        break;
-      case 'edit.rejected':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `rej-${i}`,
-          kind: 'undo',
-          text: `已拒绝 ${String(d.file ?? '')} 的一个变更片段并回滚`,
-        });
-        break;
-      case 'critic.review':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `critic-${i}`,
-          kind: 'critic',
+      break;
+    }
+    case 'tool.call': {
+      closeStreams(state);
+      const idx = push({
+        key: `tc-${i}`,
+        kind: 'tool',
+        callId: String(d.callId ?? ''),
+        tool: String(d.tool ?? ''),
+        risk: String(d.risk ?? ''),
+        input: d.input,
+        title: JSON.stringify(d.input ?? {}).slice(0, 120),
+        text: '运行中…',
+      });
+      state.toolIndex.set(String(d.callId ?? ''), idx);
+      break;
+    }
+    case 'tool.result': {
+      const idx = state.toolIndex.get(String(d.callId ?? ''));
+      if (idx !== undefined) {
+        cards[idx] = {
+          ...cards[idx]!,
           ok: d.ok === true,
-          title: 'Critic 审阅',
           text: String(d.summary ?? ''),
-          issues: Array.isArray(d.issues) ? (d.issues as unknown[]).map(String) : [],
+        };
+      } else {
+        push({
+          key: `tr-${i}`,
+          kind: 'tool',
+          ok: d.ok === true,
+          text: String(d.summary ?? ''),
         });
-        break;
-      case 'approval.request':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `ap-${i}`,
-          kind: 'approval',
-          callId: String(d.callId ?? ''),
-          title: String(d.command ?? ''),
-          text: String(d.reason ?? ''),
-        });
-        break;
-      case 'question.request':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `q-${i}`,
-          kind: 'question',
-          callId: String(d.callId ?? ''),
-          title: String(d.question ?? ''),
-          options: Array.isArray(d.options) ? (d.options as unknown[]).map(String) : [],
-        });
-        break;
-      case 'task.replan':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `rp-${i}`,
-          kind: 'replan',
-          title: `重规划 · ${String(d.reason ?? '')}`,
-          text: String(d.detail ?? ''),
-        });
-        break;
-      case 'edit.undone': {
-        const restored = Array.isArray(d.restored) ? (d.restored as string[]) : [];
-        const skipped = Array.isArray(d.skipped) ? (d.skipped as string[]) : [];
-        cards.push({
-          key: `un-${i}`,
-          kind: 'undo',
-          text: `已撤销 · 恢复: ${restored.join(', ') || '无'}${
-            skipped.length > 0 ? ` · 跳过冲突: ${skipped.join(', ')}` : ''
-          }`,
-        });
-        break;
       }
-      case 'error':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `er-${i}`,
-          kind: 'error',
-          title: String(d.code ?? 'ERROR'),
-          text: String(d.message ?? ''),
-        });
-        break;
-      case 'turn.finished':
-        flushText();
-        flushThink();
-        cards.push({
-          key: `tf-${i}`,
-          kind: 'summary',
-          outcome: String(d.outcome ?? ''),
-          text: `${String(d.usage?.inputTokens ?? 0)} in / ${String(d.usage?.outputTokens ?? 0)} out · ${String(
-            d.durationMs ?? 0,
-          )}ms`,
-        });
-        break;
-      case 'session.state': {
-        const todo = Array.isArray(d.todo) ? (d.todo as TodoItem[]) : [];
-        if (todo.length > 0) {
-          const planCard: UiCard = { key: `plan-${i}`, kind: 'plan', todo };
-          if (planIndex >= 0) cards[planIndex] = planCard;
-          else {
-            cards.push(planCard);
-            planIndex = cards.length - 1;
-          }
-        }
-        break;
-      }
-      default:
-        break;
+      break;
     }
+    case 'edit.proposed':
+      closeStreams(state);
+      push({
+        key: `ed-${i}`,
+        kind: 'edit',
+        callId: String(d.callId ?? ''),
+        file: String(d.file ?? ''),
+        title: `${String(d.beforeHash ?? '').slice(0, 7)} → ${String(d.afterHash ?? '').slice(0, 7)}`,
+        hunks: (d.hunks as DiffHunk[]) ?? [],
+      });
+      break;
+    case 'edit.rejected':
+      closeStreams(state);
+      push({
+        key: `rej-${i}`,
+        kind: 'undo',
+        text: `已拒绝 ${String(d.file ?? '')} 的一个变更片段并回滚`,
+      });
+      break;
+    case 'critic.review':
+      closeStreams(state);
+      push({
+        key: `critic-${i}`,
+        kind: 'critic',
+        ok: d.ok === true,
+        title: 'Critic 审阅',
+        text: String(d.summary ?? ''),
+        issues: Array.isArray(d.issues) ? (d.issues as unknown[]).map(String) : [],
+      });
+      break;
+    case 'subagent.start':
+      push({
+        key: `sub-${String(d.id ?? i)}`,
+        kind: 'subagent',
+        title: `子代理 · ${String(d.kind ?? 'general')}`,
+        text: String(d.task ?? ''),
+        subagentKind: String(d.kind ?? 'general'),
+        subagentTools: [],
+      });
+      break;
+    case 'subagent.tool': {
+      const key = `sub-${String(d.id ?? '')}`;
+      const idx = cards.findIndex((card) => card.key === key);
+      if (idx >= 0) {
+        const current = cards[idx]!;
+        const nextTool = {
+          tool: String(d.tool ?? ''),
+          ok: d.ok === true,
+          summary: String(d.summary ?? ''),
+        };
+        cards[idx] = { ...current, subagentTools: [...(current.subagentTools ?? []), nextTool] };
+      }
+      break;
+    }
+    case 'subagent.finished': {
+      const key = `sub-${String(d.id ?? '')}`;
+      const findings = Array.isArray(d.findings)
+        ? (d.findings as unknown[])
+            .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object')
+            .map((item) => ({
+              file: String(item.file ?? ''),
+              ...(typeof item.line === 'number' ? { line: item.line } : {}),
+              note: String(item.note ?? ''),
+            }))
+        : [];
+      const patch: Partial<UiCard> = {
+        ok: d.ok === true,
+        text: String(d.summary ?? ''),
+        subagentSteps: typeof d.steps === 'number' ? d.steps : undefined,
+        findings,
+        risks: Array.isArray(d.risks) ? (d.risks as unknown[]).map(String) : [],
+      };
+      const idx = cards.findIndex((card) => card.key === key);
+      if (idx >= 0) cards[idx] = { ...cards[idx]!, ...patch };
+      else
+        push({
+          key,
+          kind: 'subagent',
+          title: `子代理 · ${String(d.kind ?? 'general')}`,
+          ...patch,
+        });
+      break;
+    }
+    case 'subagent.aggregate':
+      push({
+        key: `subagg-${i}`,
+        kind: 'subagent',
+        title: `子代理结果汇总（${String(d.count ?? 0)}）${
+          d.resolution === 'manual_review' ? ' · 需核对冲突' : ''
+        }`,
+        text: String(d.summary ?? ''),
+        conflicts: Array.isArray(d.conflicts) ? (d.conflicts as unknown[]).map(String) : [],
+      });
+      break;
+    case 'approval.fallback':
+      closeStreams(state);
+      push({
+        key: `af-${i}`,
+        kind: 'replan',
+        title: '自动审批已回退人工确认',
+        text: String(d.detail ?? d.reason ?? ''),
+      });
+      break;
+    case 'approval.request':
+      closeStreams(state);
+      push({
+        key: `ap-${i}`,
+        kind: 'approval',
+        callId: String(d.callId ?? ''),
+        title: String(d.command ?? ''),
+        text: String(d.reason ?? ''),
+      });
+      break;
+    case 'question.request':
+      closeStreams(state);
+      push({
+        key: `q-${i}`,
+        kind: 'question',
+        callId: String(d.callId ?? ''),
+        title: String(d.question ?? ''),
+        options: Array.isArray(d.options) ? (d.options as unknown[]).map(String) : [],
+      });
+      break;
+    case 'task.replan':
+      closeStreams(state);
+      push({
+        key: `rp-${i}`,
+        kind: 'replan',
+        title: `重规划 · ${String(d.reason ?? '')}`,
+        text: String(d.detail ?? ''),
+      });
+      break;
+    case 'edit.undone': {
+      const restored = Array.isArray(d.restored) ? (d.restored as string[]) : [];
+      const skipped = Array.isArray(d.skipped) ? (d.skipped as string[]) : [];
+      push({
+        key: `un-${i}`,
+        kind: 'undo',
+        text: `已撤销 · 恢复: ${restored.join(', ') || '无'}${
+          skipped.length > 0 ? ` · 跳过冲突: ${skipped.join(', ')}` : ''
+        }`,
+      });
+      break;
+    }
+    case 'context.notice': {
+      closeStreams(state);
+      const rawItems = Array.isArray(d.items) ? (d.items as unknown[]) : [];
+      const items = rawItems
+        .filter(
+          (item): item is { kind: string; label: string; detail: string } =>
+            item !== null &&
+            typeof item === 'object' &&
+            typeof (item as { kind?: unknown }).kind === 'string' &&
+            typeof (item as { label?: unknown }).label === 'string' &&
+            typeof (item as { detail?: unknown }).detail === 'string',
+        )
+        .map((item) => ({ kind: item.kind, label: item.label, detail: item.detail }));
+      if (items.length > 0) {
+        push({
+          key: `ctx-${i}`,
+          kind: 'notice',
+          title: '上下文提示',
+          items,
+        });
+      }
+      break;
+    }
+    case 'error':
+      closeStreams(state);
+      push({
+        key: `er-${i}`,
+        kind: 'error',
+        title: String(d.code ?? 'ERROR'),
+        text: String(d.message ?? ''),
+        ...(d.retryable === true ? { retryable: true } : {}),
+      });
+      break;
+    case 'turn.finished':
+      closeStreams(state);
+      push({
+        key: `tf-${i}`,
+        kind: 'summary',
+        outcome: String(d.outcome ?? ''),
+        text: `${String(d.usage?.inputTokens ?? 0)} in / ${String(d.usage?.outputTokens ?? 0)} out · ${String(
+          d.durationMs ?? 0,
+        )}ms`,
+      });
+      break;
+    case 'session.state': {
+      const todo = Array.isArray(d.todo) ? (d.todo as TodoItem[]) : [];
+      if (todo.length > 0) {
+        const planCard: UiCard = { key: `plan-${i}`, kind: 'plan', todo };
+        if (state.planIndex >= 0) cards[state.planIndex] = planCard;
+        else state.planIndex = push(planCard);
+      }
+      break;
+    }
+    default:
+      break;
   }
-  flushText();
-  flushThink();
-  return cards;
+}
+
+function deriveCards(events: LoomEvent[]): UiCard[] {
+  const state = createCardProjector();
+  for (const ev of events) projectEvent(state, ev);
+  return state.cards;
 }
 
 function expandTopDirs(nodes: TreeNode[]): Record<string, boolean> {
@@ -1093,8 +1275,28 @@ export default function App() {
   const [appMenu, setAppMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [skills, setSkills] = useState<SkillOption[]>([]);
   const [mcpServers, setMcpServers] = useState<McpOption[]>([]);
+  const [pricing, setPricing] = useState<{ inputPerMillion: number; outputPerMillion: number }>({
+    inputPerMillion: 0,
+    outputPerMillion: 0,
+  });
+  const [quota, setQuota] = useState<{ maxTokens: number; maxToolCalls: number; maxDurationMs: number }>({
+    maxTokens: 0,
+    maxToolCalls: 0,
+    maxDurationMs: 0,
+  });
+  const [composerBlocks, setComposerBlocks] = useState<Array<{ kind: string; value: string; label?: string }>>([]);
+  const [queue, setQueue] = useState<
+    Array<{ id: string; sessionId: string; text: string; payload: ComposerPayload | null; agentId: string }>
+  >([]);
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const [workspaceSymbols, setWorkspaceSymbols] = useState<SymbolOption[]>([]);
+  const [recentFiles, setRecentFiles] = useState<string[]>([]);
   const [uiPrefs, setUiPrefs] = useState<UiPrefs>(() => loadUiPrefs());
   const tr = useMemo(() => createTranslator(uiPrefs.locale), [uiPrefs.locale]);
+
+  useEffect(() => {
+    applyTheme(uiPrefs.theme, uiPrefs.accentColor);
+  }, [uiPrefs.theme, uiPrefs.accentColor]);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('explorer');
@@ -1103,6 +1305,7 @@ export default function App() {
   const [bottomTab, setBottomTab] = useState<BottomTab>('terminal');
   const [agents, setAgents] = useState<AgentProfile[]>(() => DEFAULT_AGENTS.map((agent) => ({ ...agent })));
   const [selectedAgentId, setSelectedAgentId] = useState<string>(DEFAULT_AGENT_ID);
+  const [visibleCardLimit, setVisibleCardLimit] = useState<number>(80);
 
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [treeLoading, setTreeLoading] = useState(false);
@@ -1134,8 +1337,18 @@ export default function App() {
   const [searching, setSearching] = useState(false);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const autoScrollRef = useRef(true);
+  const draftMetaRef = useRef<{ key: string } | null>(null);
+  const seenEventSeqsRef = useRef<Set<number>>(new Set());
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<ComposerEditorHandle | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const queueFlushingRef = useRef(false);
+  const cardCacheRef = useRef<{
+    events: LoomEvent[];
+    projector: CardProjector;
+  } | null>(null);
   const eventsRef = useRef<LoomEvent[]>([]);
   const filesRef = useRef<Record<string, string>>({});
   const draftsRef = useRef<Record<string, string>>({});
@@ -1217,6 +1430,30 @@ export default function App() {
       // 忽略刷新失败，由 notice 与连接点提示。
     }
   }, []);
+
+  const resetSessionEvents = useCallback((nextEvents: LoomEvent[]) => {
+    const seen = new Set<number>();
+    for (const item of nextEvents) {
+      if (typeof item.seq === 'number') seen.add(item.seq);
+    }
+    seenEventSeqsRef.current = seen;
+    setEvents(nextEvents);
+  }, []);
+
+  /** 会话级操作（编辑重发/重新生成/重试/分支）后以服务端事件流为准重置前端状态。 */
+  const reloadSessionState = useCallback(async (): Promise<StateResponse | null> => {
+    try {
+      const res = await fetch(api('/api/state'));
+      if (!res.ok) return null;
+      const data = (await res.json()) as StateResponse;
+      setInfo(data);
+      setBusy(data.busy);
+      resetSessionEvents(data.events ?? []);
+      return data;
+    } catch {
+      return null;
+    }
+  }, [resetSessionEvents]);
 
   const refreshGit = useCallback(async () => {
     const reqId = ++gitStatusReqRef.current;
@@ -1332,8 +1569,98 @@ export default function App() {
     setChangedFiles({});
     setGitDiff(null);
     setNotice(null);
+    autoScrollRef.current = true;
     setPrompt('');
+    setComposerBlocks([]);
+    cardCacheRef.current = null;
     composerRef.current?.clear();
+  }, []);
+
+  useEffect(() => {
+    setRecentFiles(loadRecentFiles(info?.workspaceRoot));
+  }, [info?.workspaceRoot]);
+
+  const draftKey =
+    ready && info?.workspaceRoot && info.sessionId
+      ? `${info.workspaceRoot}::${info.sessionId}`
+      : null;
+
+  useEffect(() => {
+    if (!draftKey) return;
+    if (draftMetaRef.current?.key !== draftKey) {
+      draftMetaRef.current = { key: draftKey };
+      try {
+        const saved = window.localStorage.getItem(`loom.draft:${draftKey}`);
+        if (saved && saved.trim().length > 0) {
+          setPrompt(saved);
+          requestAnimationFrame(() => composerRef.current?.setText(saved));
+        }
+      } catch {
+        // localStorage 不可用时忽略草稿恢复
+      }
+      return;
+    }
+    try {
+      if (prompt.trim().length > 0) window.localStorage.setItem(`loom.draft:${draftKey}`, prompt);
+      else window.localStorage.removeItem(`loom.draft:${draftKey}`);
+    } catch {
+      // 忽略本地存储异常
+    }
+  }, [draftKey, prompt]);
+
+  const loadBlockSources = useCallback(async () => {
+    try {
+      const res = await fetch(api('/api/blocks/skills'));
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { skills?: SkillOption[] };
+        setSkills(Array.isArray(data.skills) ? data.skills : []);
+      }
+    } catch {
+      // 忽略 Skill 列表读取失败，输入框仍可插入文件块。
+    }
+    try {
+      const res = await fetch(api('/api/blocks/mcp'));
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { servers?: McpOption[] };
+        setMcpServers(Array.isArray(data.servers) ? data.servers : []);
+      }
+    } catch {
+      // 忽略 MCP 列表读取失败。
+    }
+    try {
+      const res = await fetch(api('/api/blocks/files?limit=2000'));
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { files?: unknown };
+        setWorkspaceFiles(
+          Array.isArray(data.files) ? data.files.filter((item): item is string => typeof item === 'string') : [],
+        );
+      }
+    } catch {
+      // 忽略文件候选读取失败，回退到文件树候选。
+    }
+    try {
+      const res = await fetch(api('/api/blocks/symbols?limit=500'));
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { symbols?: unknown };
+        const list: SymbolOption[] = [];
+        if (Array.isArray(data.symbols)) {
+          for (const item of data.symbols) {
+            if (item === null || typeof item !== 'object') continue;
+            const row = item as Record<string, unknown>;
+            if (typeof row.name !== 'string' || row.name.length === 0) continue;
+            list.push({
+              name: row.name,
+              ...(typeof row.path === 'string' ? { path: row.path } : {}),
+              ...(typeof row.kind === 'string' ? { kind: row.kind } : {}),
+              ...(typeof row.startLine === 'number' ? { startLine: row.startLine } : {}),
+            });
+          }
+        }
+        setWorkspaceSymbols(list);
+      }
+    } catch {
+      // 忽略符号候选读取失败。
+    }
   }, []);
 
   const loadAgentSettings = useCallback(async () => {
@@ -1344,7 +1671,23 @@ export default function App() {
         agents?: unknown;
         defaultAgent?: unknown;
         accessMode?: unknown;
+        modelInputPricePerMillion?: unknown;
+        modelOutputPricePerMillion?: unknown;
+        quotaMaxTokens?: unknown;
+        quotaMaxToolCalls?: unknown;
+        quotaMaxDurationMs?: unknown;
       };
+      const numeric = (value: unknown): number =>
+        typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+      setPricing({
+        inputPerMillion: numeric(data.modelInputPricePerMillion),
+        outputPerMillion: numeric(data.modelOutputPricePerMillion),
+      });
+      setQuota({
+        maxTokens: numeric(data.quotaMaxTokens),
+        maxToolCalls: numeric(data.quotaMaxToolCalls),
+        maxDurationMs: numeric(data.quotaMaxDurationMs),
+      });
       setAccessMode(normalizeAccessMode(data.accessMode));
       const rawAgents = Array.isArray(data.agents) ? data.agents : [];
       const list: AgentProfile[] = [];
@@ -1380,10 +1723,26 @@ export default function App() {
     void loadAgentSettings();
   }, [ready, info?.workspaceRoot, loadAgentSettings]);
 
+  // F-14 长会话窗口化：切换会话时回到默认最近 80 张卡片。
+  useEffect(() => {
+    setVisibleCardLimit(80);
+  }, [info?.sessionId]);
+
   const changeAccessMode = useCallback(
     async (mode: AccessMode) => {
       setAccessMenuOpen(false);
       const previous = accessMode;
+      if (mode === 'full' && previous !== 'full') {
+        const confirmed = await confirmDialog({
+          title: '开启完全访问（高风险）',
+          message:
+            '完全访问模式下，Agent 将跳过所有审批门直接执行写文件、运行命令等操作。请确认你已了解风险并信任当前任务，可随时切换回人工/自动审批模式。',
+          confirmText: '确认开启',
+          cancelText: '取消',
+          danger: true,
+        });
+        if (!confirmed) return;
+      }
       setAccessMode(mode);
       setNotice(null);
       try {
@@ -1413,31 +1772,8 @@ export default function App() {
   // 工作区变化时刷新可插入的 Skill / MCP 块数据源。
   useEffect(() => {
     if (!ready || !info?.workspaceRoot) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch(api('/api/blocks/skills'));
-        if (res.ok) {
-          const data = (await res.json().catch(() => ({}))) as { skills?: SkillOption[] };
-          if (!cancelled) setSkills(Array.isArray(data.skills) ? data.skills : []);
-        }
-      } catch {
-        // 忽略 Skill 列表读取失败，输入框仍可插入文件块。
-      }
-      try {
-        const res = await fetch(api('/api/blocks/mcp'));
-        if (res.ok) {
-          const data = (await res.json().catch(() => ({}))) as { servers?: McpOption[] };
-          if (!cancelled) setMcpServers(Array.isArray(data.servers) ? data.servers : []);
-        }
-      } catch {
-        // 忽略 MCP 列表读取失败。
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [ready, info?.workspaceRoot]);
+    void loadBlockSources();
+  }, [ready, info?.workspaceRoot, loadBlockSources]);
 
   const switchWorkspace = useCallback(
     async (target: string) => {
@@ -1493,6 +1829,12 @@ export default function App() {
     setSearchResults([]);
     setSkills([]);
     setMcpServers([]);
+    setComposerBlocks([]);
+    setQueue([]);
+    setWorkspaceFiles([]);
+    setWorkspaceSymbols([]);
+    setRecentFiles([]);
+    cardCacheRef.current = null;
     setSettingsOpen(false);
     setGovernanceOpen(false);
     setPickerOpen(false);
@@ -1770,12 +2112,26 @@ export default function App() {
 
   useEffect(() => {
     if (!ready || !info?.workspaceRoot) return;
+    const activeSessionId = info.sessionId;
+    const seen = new Set<number>();
+    for (const item of eventsRef.current) {
+      if (typeof item.seq === 'number') seen.add(item.seq);
+    }
+    seenEventSeqsRef.current = seen;
     const last = eventsRef.current.at(-1);
     const since = last?.seq ?? 0;
     const source = new EventSource(api(`/api/events?sinceSeq=${since}`));
     source.onmessage = (message) => {
       try {
         const ev = JSON.parse(message.data) as LoomEvent;
+        if (typeof ev.seq === 'number') {
+          if (seenEventSeqsRef.current.has(ev.seq)) return;
+          seenEventSeqsRef.current.add(ev.seq);
+        }
+        if (ev.sessionId && activeSessionId && ev.sessionId !== activeSessionId) {
+          if (ev.type === 'turn.finished' || ev.type === 'user.message') void refreshSessions();
+          return;
+        }
         setEvents((prev) => [...prev, ev]);
         const d = ev.data ?? {};
         if (ev.type === 'session.state') {
@@ -1793,6 +2149,9 @@ export default function App() {
           setBusy(false);
           void refreshState();
           void refreshSessions();
+        }
+        if (ev.type === 'error' && d.code === 'QUOTA_EXCEEDED') {
+          setNotice(String(d.message ?? '配额超限，任务已终止'));
         }
         if (ev.type === 'edit.proposed') {
           const file = String(d.file ?? '');
@@ -1869,11 +2228,33 @@ export default function App() {
   }, [ready, info?.workspaceRoot, info?.sessionId, refreshState, refreshTree, refreshGit, refreshSessions, fetchFileText, syncFileFromDisk]);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = chatScrollRef.current;
+    if (!el || !autoScrollRef.current) return;
+    el.scrollTop = el.scrollHeight;
   }, [events.length]);
 
-  const cards = useMemo(() => deriveCards(events), [events]);
-  const filePaths = useMemo(() => {
+  const cards = useMemo(() => {
+    const cached = cardCacheRef.current;
+    if (cached && cached.events === events) return cached.projector.cards;
+    if (
+      cached &&
+      cached.events.length > 0 &&
+      events.length >= cached.events.length &&
+      events[cached.events.length - 1] === cached.events[cached.events.length - 1]
+    ) {
+      for (let i = cached.events.length; i < events.length; i++) {
+        projectEvent(cached.projector, events[i]!);
+      }
+      cached.events = events;
+      cached.projector.cards = cached.projector.cards.slice();
+      return cached.projector.cards;
+    }
+    const projector = createCardProjector();
+    for (const ev of events) projectEvent(projector, ev);
+    cardCacheRef.current = { events, projector };
+    return projector.cards;
+  }, [events]);
+  const treeFilePaths = useMemo(() => {
     const out: string[] = [];
     const walk = (nodes: TreeNode[]): void => {
       for (const node of nodes) {
@@ -1882,8 +2263,12 @@ export default function App() {
       }
     };
     walk(tree);
-    return out.slice(0, 500);
+    return out;
   }, [tree]);
+  const filePaths = useMemo(
+    () => (workspaceFiles.length > 0 ? workspaceFiles : treeFilePaths.slice(0, 2000)),
+    [workspaceFiles, treeFilePaths],
+  );
   const reviewLocked = useMemo(() => Object.keys(pendingReviewFiles).length > 0, [pendingReviewFiles]);
   const displayState = reviewLocked
     ? 'review'
@@ -1955,6 +2340,154 @@ export default function App() {
     return empty;
   }, [events]);
 
+  const usageStats = useMemo(() => {
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let turns = 0;
+    let toolCalls = 0;
+    const groupMap = new Map<string, { label: string; inputTokens: number; outputTokens: number }>();
+    let currentLabel = '默认';
+    for (const ev of events) {
+      if (ev.type === 'user.message') {
+        const agent = String((ev.data as { agentName?: unknown }).agentName ?? '').trim();
+        const model = String((ev.data as { model?: unknown }).model ?? '').trim();
+        currentLabel = [agent, model].filter(Boolean).join(' · ') || '默认';
+      } else if (ev.type === 'turn.finished') {
+        const usage = ev.data?.usage as { inputTokens?: unknown; outputTokens?: unknown } | undefined;
+        if (usage) {
+          const input = Number(usage.inputTokens ?? 0) || 0;
+          const output = Number(usage.outputTokens ?? 0) || 0;
+          inputTokens += input;
+          outputTokens += output;
+          const existing = groupMap.get(currentLabel) ?? {
+            label: currentLabel,
+            inputTokens: 0,
+            outputTokens: 0,
+          };
+          existing.inputTokens += input;
+          existing.outputTokens += output;
+          groupMap.set(currentLabel, existing);
+        }
+        turns += 1;
+      } else if (ev.type === 'tool.call') {
+        toolCalls += 1;
+      }
+    }
+    const cost =
+      (inputTokens / 1_000_000) * pricing.inputPerMillion +
+      (outputTokens / 1_000_000) * pricing.outputPerMillion;
+    const hasPricing = pricing.inputPerMillion > 0 || pricing.outputPerMillion > 0;
+    const groups = [...groupMap.values()].map((group) => ({
+      ...group,
+      totalTokens: group.inputTokens + group.outputTokens,
+      cost:
+        (group.inputTokens / 1_000_000) * pricing.inputPerMillion +
+        (group.outputTokens / 1_000_000) * pricing.outputPerMillion,
+    }));
+    return {
+      inputTokens,
+      outputTokens,
+      totalTokens: inputTokens + outputTokens,
+      turns,
+      toolCalls,
+      cost,
+      hasPricing,
+      groups,
+    };
+  }, [events, pricing]);
+  const quotaTokenPct =
+    quota.maxTokens > 0 ? Math.min(999, Math.round((usageStats.totalTokens / quota.maxTokens) * 100)) : null;
+  const draftTokens = useMemo(() => estimateDraftTokens(prompt), [prompt]);
+  const visibleQueue = useMemo(
+    () => queue.filter((item) => item.sessionId === info?.sessionId),
+    [queue, info?.sessionId],
+  );
+  const composerInsights = useMemo(() => {
+    const chips: Array<{ key: string; label: string; tone: 'ok' | 'warn' | 'info' }> = [];
+    const skillSet = new Set(skills.map((skill) => skill.name));
+    const mcpMap = new Map(mcpServers.map((server) => [server.name, server]));
+    const fileSet = filePaths.length > 0 ? new Set(filePaths) : null;
+    for (const block of composerBlocks) {
+      if (block.kind === 'skill') {
+        const exists = skillSet.has(block.value);
+        chips.push({
+          key: `sk:${block.value}`,
+          tone: exists ? 'ok' : 'warn',
+          label: exists ? `Skill · ${block.value}（已找到）` : `Skill · ${block.value}（未找到）`,
+        });
+      } else if (block.kind === 'mcp') {
+        const server = mcpMap.get(block.value);
+        if (!server) {
+          chips.push({ key: `mcp:${block.value}`, tone: 'warn', label: `MCP · ${block.value}（未配置）` });
+        } else if (server.connected === true) {
+          chips.push({
+            key: `mcp:${block.value}`,
+            tone: 'ok',
+            label: `MCP · ${block.value}（已连接 · ${server.tools ?? 0} 个工具）`,
+          });
+        } else if (server.error) {
+          chips.push({
+            key: `mcp:${block.value}`,
+            tone: 'warn',
+            label: `MCP · ${block.value}（连接失败：${server.error.slice(0, 24)}）`,
+          });
+        } else {
+          chips.push({
+            key: `mcp:${block.value}`,
+            tone: 'info',
+            label: `MCP · ${block.value}（尚未连接，发送时自动连接）`,
+          });
+        }
+      } else if (block.kind === 'file') {
+        const exists = fileSet === null || fileSet.has(block.value);
+        chips.push({
+          key: `file:${block.value}`,
+          tone: exists ? 'ok' : 'warn',
+          label: exists ? `@${block.value}` : `@${block.value}（文件不存在）`,
+        });
+      } else if (block.kind === 'image') {
+        chips.push({
+          key: `img:${block.value}`,
+          tone: info?.vision === false ? 'warn' : 'ok',
+          label: info?.vision === false ? '图片（当前模型不支持视觉，仅记录不发送）' : '图片（将随消息发送）',
+        });
+      } else if (block.kind === 'attachment') {
+        chips.push({
+          key: `att:${block.value}`,
+          tone: 'ok',
+          label: `${block.label ?? '文本附件'}（发送时注入正文）`,
+        });
+      }
+    }
+    if (fileSet) {
+      const unresolved: string[] = [];
+      const refRegex = /(^|\s)@([^\s@#，。；：！？,;]+)/g;
+      for (const match of prompt.matchAll(refRegex)) {
+        const value = (match[2] ?? '').replace(/[),.;!?，。；：！？、]+$/u, '');
+        if (!value || value === 'workspace' || value === 'git:staged' || value === 'git:unstaged') continue;
+        if (fileSet.has(value) || filePaths.some((file) => file.startsWith(`${value}/`))) continue;
+        if (!unresolved.includes(value)) unresolved.push(value);
+      }
+      for (const value of unresolved.slice(0, 3)) {
+        chips.push({ key: `ref:${value}`, tone: 'warn', label: `@${value} 引用未找到` });
+      }
+    }
+    const symbolSet = new Set(workspaceSymbols.map((symbol) => symbol.name));
+    if (symbolSet.size > 0) {
+      const missing: string[] = [];
+      const symbolRegex = /(^|\s)#([A-Za-z_][A-Za-z0-9_]*)/g;
+      for (const match of prompt.matchAll(symbolRegex)) {
+        const name = match[2] ?? '';
+        if (!name || symbolSet.has(name) || missing.includes(name)) continue;
+        missing.push(name);
+      }
+      for (const name of missing.slice(0, 2)) {
+        chips.push({ key: `sym:${name}`, tone: 'warn', label: `#${name} 符号未找到` });
+      }
+    }
+    return chips;
+  }, [composerBlocks, prompt, skills, mcpServers, filePaths, workspaceSymbols, info?.vision]);
+
   const problems = useMemo(() => {
     const callTools = new Map<string, { tool: string; input: Record<string, unknown> }>();
     for (const ev of events) {
@@ -1994,36 +2527,395 @@ export default function App() {
     return list;
   }, [events]);
 
+  const handleComposerChange = useCallback((text: string, payload: ComposerPayload) => {
+    setPrompt(text);
+    setComposerBlocks(payload.blocks);
+  }, []);
+
+  const recordRecentFiles = useCallback(
+    (files: string[]) => {
+      if (files.length === 0) return;
+      const root = info?.workspaceRoot;
+      setRecentFiles((prev) => {
+        const next = [...files, ...prev.filter((item) => !files.includes(item))].slice(0, 20);
+        saveRecentFiles(root, next);
+        return next;
+      });
+    },
+    [info?.workspaceRoot],
+  );
+
+  const submitTaskPayload = useCallback(
+    async (
+      rawText: string,
+      payload: ComposerPayload | null,
+      agentId: string,
+    ): Promise<boolean> => {
+      const text = rawText.trim();
+      if (text.length === 0) return true;
+      setBusy(true);
+      setNotice(null);
+      try {
+        const res = await fetch(api('/api/task'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            prompt: text,
+            agentId,
+            ...(payload ? { blocks: payload.blocks, segments: payload.segments } : {}),
+          }),
+        });
+        if (!res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          setNotice(data.error ?? '请求失败');
+          return false;
+        }
+        const files = (payload?.blocks ?? [])
+          .filter((block) => block.kind === 'file')
+          .map((block) => block.value);
+        if (files.length > 0) recordRecentFiles(files);
+        return true;
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        void refreshState();
+        void refreshTree();
+        void refreshSessions();
+      }
+    },
+    [recordRecentFiles, refreshState, refreshTree, refreshSessions],
+  );
+
+  const editAndResendMessage = useCallback(
+    async (seq: number, currentText: string) => {
+      if (busy || switchingSession) {
+        setNotice('任务运行中，请等待完成后再编辑重发');
+        return;
+      }
+      const next = await promptDialog({
+        title: '编辑并重发用户消息',
+        label: '用户消息内容（将截断该消息之后的对话并重新执行）',
+        defaultValue: currentText,
+        confirmText: '保存并重发',
+        validate: (value) => (value.trim().length === 0 ? '内容不能为空' : null),
+      });
+      if (next === null) return;
+      const text = next.trim();
+      if (text.length === 0) return;
+      setBusy(true);
+      setNotice(null);
+      try {
+        const res = await fetch(api('/api/sessions/edit'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ seq, text }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          setBusy(false);
+          setNotice(data.error ?? '编辑重发失败');
+          return;
+        }
+        await reloadSessionState();
+        void refreshSessions();
+      } catch (err) {
+        setBusy(false);
+        setNotice(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [busy, switchingSession, reloadSessionState, refreshSessions],
+  );
+
+  const regenerateLastReply = useCallback(async () => {
+    if (busy || switchingSession) {
+      setNotice('任务运行中，请等待完成后再重新生成');
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch(api('/api/sessions/regenerate'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setBusy(false);
+        setNotice(data.error ?? '重新生成失败');
+        return;
+      }
+      await reloadSessionState();
+      void refreshSessions();
+    } catch (err) {
+      setBusy(false);
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
+  }, [busy, switchingSession, reloadSessionState, refreshSessions]);
+
+  const retryFailedTurn = useCallback(async () => {
+    if (busy || switchingSession) {
+      setNotice('任务运行中，请等待完成后再重试');
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch(api('/api/sessions/retry'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setBusy(false);
+        setNotice(data.error ?? '重试失败');
+        return;
+      }
+      await reloadSessionState();
+      void refreshSessions();
+    } catch (err) {
+      setBusy(false);
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
+  }, [busy, switchingSession, reloadSessionState, refreshSessions]);
+
+  const forkCurrentSession = useCallback(
+    async (fromSeq?: number) => {
+      if (switchingSession) return;
+      if (busy) {
+        setNotice('任务运行中，请等待完成后再分支会话');
+        return;
+      }
+      setSwitchingSession(true);
+      setNotice(null);
+      try {
+        const res = await fetch(api('/api/sessions/fork'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(fromSeq !== undefined ? { fromSeq } : {}),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          session?: SessionSummary;
+          state?: StateResponse;
+          error?: string;
+        };
+        if (!res.ok || !data.state) {
+          setNotice(data.error ?? '分支会话失败');
+          return;
+        }
+        setInfo(data.state);
+        setBusy(data.state.busy);
+        resetSessionEvents(data.state.events ?? []);
+        void refreshSessions();
+        if (data.session) setNotice(`已创建分支会话：${data.session.title}`);
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSwitchingSession(false);
+      }
+    },
+    [busy, switchingSession, resetSessionEvents, refreshSessions],
+  );
+
+  const attachImageFile = useCallback(
+    async (
+      file: File,
+    ): Promise<{ id: string; label: string; kind: 'image' | 'attachment' } | null> => {
+      const isImage = file.type.startsWith('image/');
+      const allowedImage = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type);
+      const allowedExt = /\.(txt|md|json|log|csv|ts|tsx|js|jsx|mjs|cjs|py|css|html|xml|yaml|yml|toml|sh|ps1)$/i;
+      const fileName = file.name || (isImage ? 'screenshot.png' : 'attachment.txt');
+      if (isImage && !allowedImage) {
+        setNotice('仅支持 PNG / JPEG / WebP / GIF 图片');
+        return null;
+      }
+      if (!isImage && !allowedExt.test(fileName)) {
+        setNotice('仅支持图片或文本文件附件（txt / md / json / log / 源码等）');
+        return null;
+      }
+      const limit = isImage ? 8 * 1024 * 1024 : 1024 * 1024;
+      if (file.size > limit) {
+        setNotice(isImage ? '图片过大（最多 8MB）' : '文本附件过大（最多 1MB）');
+        return null;
+      }
+      setNotice(null);
+      try {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result ?? ''));
+          reader.onerror = () => reject(new Error('读取附件失败'));
+          reader.readAsDataURL(file);
+        });
+        const res = await fetch(api('/api/attachments'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ dataUrl, name: fileName }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          attachment?: { id?: string; name?: string; kind?: string };
+          error?: string;
+        };
+        if (!res.ok || !data.attachment?.id) {
+          setNotice(data.error ?? '上传附件失败');
+          return null;
+        }
+        const kind: 'image' | 'attachment' = data.attachment.kind === 'file' ? 'attachment' : 'image';
+        const name = data.attachment.name || fileName || (isImage ? '截图' : '附件');
+        if (kind === 'image' && info && info.vision === false) {
+          setNotice('当前模型不支持图像输入：图片会记录在消息中，但不会发送给模型');
+        }
+        return {
+          id: data.attachment.id,
+          label: kind === 'image' ? `图片 · ${name}` : `附件 · ${name}`,
+          kind,
+        };
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+        return null;
+      }
+    },
+    [info],
+  );
+
+  const attachImageAndInsert = useCallback(
+    async (file: File) => {
+      const uploaded = await attachImageFile(file);
+      if (!uploaded) return;
+      composerRef.current?.insertBlock(
+        uploaded.kind === 'attachment' ? 'attachment' : 'image',
+        uploaded.id,
+        uploaded.label,
+      );
+      requestAnimationFrame(() => composerRef.current?.focus());
+    },
+    [attachImageFile],
+  );
+
   const send = useCallback(async () => {
-    const text = prompt.trim();
-    if (text.length === 0 || busy) return;
+    const payload = composerRef.current?.getPayload() ?? null;
+    const rawText = payload ? payload.text : prompt;
+    const text = rawText.trim();
+    if (text.length === 0) return;
+    const isPlainCommand =
+      payload !== null &&
+      payload.blocks.length === 0 &&
+      payload.segments.every((segment) => segment.type === 'text');
+    const commandMatch = isPlainCommand ? /^\/(clear|compact|retry)$/i.exec(text) : null;
+    if (commandMatch) {
+      const command = commandMatch[1]!.toLowerCase();
+      setPrompt('');
+      setComposerBlocks([]);
+      composerRef.current?.clear();
+      setNotice(null);
+      if (command === 'clear') {
+        await createSession();
+        return;
+      }
+      if (busy || switchingSession) {
+        setNotice('任务运行中，请等待完成后再执行该命令');
+        return;
+      }
+      if (command === 'compact') {
+        try {
+          const res = await fetch(api('/api/compact'), { method: 'POST' });
+          const data = (await res.json().catch(() => ({}))) as { compacted?: boolean; error?: string };
+          if (!res.ok) {
+            setNotice(data.error ?? '压缩上下文失败');
+            return;
+          }
+          setNotice(data.compacted ? '上下文已压缩为结构化摘要' : '当前没有更早的历史可压缩');
+          void refreshState();
+        } catch (err) {
+          setNotice(err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+      const lastUser = [...eventsRef.current]
+        .reverse()
+        .find((event) => event.type === 'user.message' && typeof event.data?.text === 'string');
+      const lastText = lastUser ? String(lastUser.data.text ?? '') : '';
+      if (lastText.trim().length === 0) {
+        setNotice('没有可重新发送的用户消息');
+        return;
+      }
+      const ok = await submitTaskPayload(lastText, null, selectedAgentId);
+      if (!ok) setNotice('重新发送失败');
+      return;
+    }
     if (reviewLocked) {
       setNotice(tr('review.locked'));
       return;
     }
-    setPrompt('');
-    composerRef.current?.clear();
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = await fetch(api('/api/task'), {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt: text, agentId: selectedAgentId }),
-      });
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        setNotice(data.error ?? '请求失败');
+    const originalPrompt = prompt;
+    const restoreInput = (): void => {
+      composerRef.current?.setText(originalPrompt);
+      setPrompt(originalPrompt);
+      requestAnimationFrame(() => composerRef.current?.focus());
+    };
+    if (busy) {
+      const sid = info?.sessionId ?? '';
+      if (!sid) return;
+      if (queue.filter((item) => item.sessionId === sid).length >= 10) {
+        setNotice('待发送队列已满（最多 10 条）');
+        return;
       }
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-      void refreshState();
-      void refreshTree();
-      void refreshSessions();
+      const queued = {
+        id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        sessionId: sid,
+        text,
+        payload,
+        agentId: selectedAgentId,
+      };
+      setQueue((prev) => [...prev, queued]);
+      setPrompt('');
+      setComposerBlocks([]);
+      composerRef.current?.clear();
+      setNotice('已加入待发送队列，将在当前任务完成后自动发送');
+      return;
     }
-  }, [prompt, busy, reviewLocked, tr, selectedAgentId, refreshState, refreshTree, refreshSessions]);
+    setPrompt('');
+    setComposerBlocks([]);
+    composerRef.current?.clear();
+    setNotice(null);
+    const ok = await submitTaskPayload(text, payload, selectedAgentId);
+    if (!ok) restoreInput();
+  }, [
+    prompt,
+    busy,
+    info?.sessionId,
+    queue,
+    reviewLocked,
+    tr,
+    selectedAgentId,
+    createSession,
+    switchingSession,
+    submitTaskPayload,
+  ]);
+
+  const removeQueued = useCallback((id: string) => {
+    setQueue((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !info?.sessionId || busy || switchingSession || reviewLocked) return;
+    if (queueFlushingRef.current) return;
+    const sid = info.sessionId;
+    const next = queue.find((item) => item.sessionId === sid);
+    if (!next) return;
+    queueFlushingRef.current = true;
+    setQueue((prev) => prev.filter((item) => item.id !== next.id));
+    void (async () => {
+      try {
+        const ok = await submitTaskPayload(next.text, next.payload, next.agentId);
+        if (!ok) setNotice('队列消息发送失败，请检查设置或网络后重试');
+      } finally {
+        queueFlushingRef.current = false;
+      }
+    })();
+  }, [ready, info?.sessionId, busy, switchingSession, reviewLocked, queue, submitTaskPayload]);
 
   const post = useCallback(async (url: string, body?: unknown): Promise<unknown> => {
     try {
@@ -2104,8 +2996,12 @@ export default function App() {
 
   const resume = useCallback(async () => {
     setBusy(true);
-    await post('/api/resume');
-    setBusy(false);
+    const data = await post('/api/resume');
+    if (data === null) {
+      setBusy(false);
+      void refreshState();
+      return;
+    }
     void refreshState();
     void refreshTree();
   }, [post, refreshState, refreshTree]);
@@ -2154,6 +3050,7 @@ export default function App() {
       setGitDiff(null);
       setActiveFile(rel);
       setActiveLine(line ?? null);
+      recordRecentFiles([rel]);
       // 编辑器始终处于可编辑状态：打开文件即准备草稿与撤销历史。
       setShowInlineDiff(review);
       if (draftsRef.current[rel] === undefined) {
@@ -2169,7 +3066,7 @@ export default function App() {
         };
       }
     },
-    [fetchFileText],
+    [fetchFileText, recordRecentFiles],
   );
 
   const clearDraft = useCallback((rel: string) => {
@@ -2989,7 +3886,7 @@ export default function App() {
           label: active ? '当前会话不可删除' : '删除会话',
           icon: 'close',
           danger: true,
-          disabled: active || busy || switchingSession,
+          disabled: active || session.busy === true || switchingSession,
           onSelect: () => void deleteSession(session),
         },
         { sep: true },
@@ -2997,7 +3894,7 @@ export default function App() {
       ];
       openContextMenu(event, items);
     },
-    [renameSession, deleteSession, copyText, openContextMenu, busy, switchingSession],
+    [renameSession, deleteSession, copyText, openContextMenu, switchingSession],
   );
 
   const composerContextMenu = useCallback(
@@ -3063,6 +3960,18 @@ export default function App() {
 
   useEffect(() => {
     void isAppWindowMaximized().then(setWindowMaximized);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void subscribeWindowResize((maximized) => {
+      if (!disposed) setWindowMaximized(maximized);
+    }).then((off) => {
+      if (disposed) off();
+      else unlisten = off;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   const handleToggleMaximizeWindow = useCallback(() => {
@@ -3088,10 +3997,21 @@ export default function App() {
         {
           id: 'open-explorer',
           label: '打开资源管理器',
+          icon: 'folderOpen',
+          onSelect: () => {
+            void post('/api/workspace/reveal').then((result) => {
+              if (result !== null) setNotice('已在系统资源管理器中打开工作区');
+            });
+          },
+        },
+        {
+          id: 'open-sidebar-explorer',
+          label: '在侧栏显示文件树',
           icon: 'explorer',
           onSelect: () => {
             setSidebarOpen(true);
             setSidebarTab('explorer');
+            void refreshTree();
           },
         },
         { id: 'switch', label: '切换工作区目录…', icon: 'folderOpen', onSelect: () => setPickerOpen(true) },
@@ -3114,7 +4034,7 @@ export default function App() {
         },
       ]);
     },
-    [openContextMenu, refreshTree, refreshGit, copyText, info?.workspaceRoot],
+    [openContextMenu, post, refreshTree, refreshGit, copyText, info?.workspaceRoot],
   );
 
   const searchHitMenu = useCallback(
@@ -3698,19 +4618,65 @@ export default function App() {
           onContextMenu={(event) => messageContextMenu(event, card)}
         >
           <div className="user-bubble">
-            {card.blocks && card.blocks.length > 0 && (
+            {card.blocks && card.blocks.some((block) => block.kind === 'image') && (
+              <div className="user-block-images">
+                {card.blocks
+                  .filter((block) => block.kind === 'image')
+                  .map((block) => (
+                    <img
+                      key={`img:${block.value}`}
+                      className="user-block-image"
+                      src={api(`/api/attachments/${encodeURIComponent(block.value)}`)}
+                      alt={block.label ?? '图片附件'}
+                      title={block.label ?? '图片附件'}
+                      loading="lazy"
+                    />
+                  ))}
+              </div>
+            )}
+            {card.blocks && card.blocks.some((block) => block.kind !== 'image') && (
               <div className="user-blocks">
-                {card.blocks.map((block) => (
-                  <span key={`${block.kind}:${block.value}`} className={`inline-block-chip kind-${block.kind}`}>
-                    {block.kind === 'skill' ? `Skill · ${block.value}` : `MCP · ${block.value}`}
-                  </span>
-                ))}
+                {card.blocks
+                  .filter((block) => block.kind !== 'image')
+                  .map((block) => (
+                    <span key={`${block.kind}:${block.value}`} className={`inline-block-chip kind-${block.kind}`}>
+                      {block.kind === 'skill'
+                        ? `Skill · ${block.value}`
+                        : block.kind === 'mcp'
+                          ? `MCP · ${block.value}`
+                          : block.kind === 'attachment'
+                            ? (block.label ?? `附件 · ${block.value}`)
+                            : `@${block.value}`}
+                    </span>
+                  ))}
               </div>
             )}
             {card.mode && card.mode !== 'Agent' && (
               <span className={`user-mode-chip mode-${card.mode.toLowerCase()}`}>{card.mode}</span>
             )}
             {card.text ? <span className="user-bubble-text">{card.text}</span> : null}
+            {typeof card.seq === 'number' && (
+              <div className="msg-actions">
+                <button
+                  type="button"
+                  className="msg-action-btn"
+                  disabled={busy || switchingSession}
+                  onClick={() => void editAndResendMessage(card.seq!, card.text ?? '')}
+                  title="编辑该用户消息并截断其后对话重新执行"
+                >
+                  编辑重发
+                </button>
+                <button
+                  type="button"
+                  className="msg-action-btn"
+                  disabled={busy || switchingSession}
+                  onClick={() => void forkCurrentSession(card.seq)}
+                  title="从该消息处创建分支会话"
+                >
+                  从此分支
+                </button>
+              </div>
+            )}
           </div>
         </div>
       );
@@ -3746,6 +4712,26 @@ export default function App() {
           </div>
           <div className="assistant-body">
             <MarkdownContent text={card.text ?? ''} />
+            <div className="msg-actions">
+              <button
+                type="button"
+                className="msg-action-btn"
+                disabled={busy || switchingSession}
+                onClick={() => void regenerateLastReply()}
+                title="重新生成上一条回复"
+              >
+                重新生成
+              </button>
+              <button
+                type="button"
+                className="msg-action-btn"
+                disabled={busy || switchingSession}
+                onClick={() => void forkCurrentSession()}
+                title="复制当前会话为分支"
+              >
+                分支会话
+              </button>
+            </div>
           </div>
         </div>
       );
@@ -3759,6 +4745,47 @@ export default function App() {
           text={thinkingText}
           live={live}
         />
+      );
+    }
+    if (card.kind === 'subagent') {
+      const tools = card.subagentTools ?? [];
+      return (
+        <div
+          key={card.key}
+          className={`sys-card subagent-card ${card.ok === false ? 'error' : card.ok === true ? 'ok' : ''}`}
+        >
+          <Icon name="blocks" size={13} />
+          <div>
+            <div className="sys-title">
+              {card.title}
+              {typeof card.subagentSteps === 'number' ? ` · ${card.subagentSteps} 步` : ''}
+              {card.ok === true ? ' · 完成' : card.ok === false ? ' · 失败' : ' · 运行中'}
+            </div>
+            {card.text && <div className="sys-detail">{card.text}</div>}
+            {tools.length > 0 && (
+              <details className="subagent-trace">
+                <summary>子代理轨迹（{tools.length} 个工具调用）</summary>
+                {tools.map((item, index) => (
+                  <div key={index} className={`subagent-tool ${item.ok ? 'ok' : 'fail'}`}>
+                    {item.ok ? '✓' : '✗'} {item.tool} · {item.summary}
+                  </div>
+                ))}
+              </details>
+            )}
+            {(card.findings ?? []).map((finding, index) => (
+              <div key={index} className="sys-detail">
+                {finding.file}
+                {finding.line ? `:${finding.line}` : ''} · {finding.note}
+              </div>
+            ))}
+            {(card.risks ?? []).length > 0 && (
+              <div className="sys-detail warn-text">风险：{(card.risks ?? []).join('；')}</div>
+            )}
+            {(card.conflicts ?? []).length > 0 && (
+              <div className="sys-detail warn-text">冲突：{(card.conflicts ?? []).join('；')}</div>
+            )}
+          </div>
+        </div>
       );
     }
     if (card.kind === 'replan') {
@@ -3798,6 +4825,21 @@ export default function App() {
         </div>
       );
     }
+    if (card.kind === 'notice') {
+      return (
+        <div key={card.key} className="sys-card notice">
+          <Icon name="alert" size={13} />
+          <div>
+            <div className="sys-title">{card.title}</div>
+            {(card.items ?? []).map((item, index) => (
+              <div key={index} className="sys-detail">
+                {item.kind === 'truncated' ? '已截断' : '未找到'} · {item.label}：{item.detail}
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
     if (card.kind === 'error') {
       return (
         <div key={card.key} className="sys-card error">
@@ -3805,6 +4847,30 @@ export default function App() {
           <div>
             <div className="sys-title">{card.title}</div>
             <div className="sys-detail">{card.text}</div>
+            {card.retryable && (
+              <div className="msg-actions" style={{ justifyContent: 'flex-start' }}>
+                <button
+                  type="button"
+                  className="btn-primary sm error-retry-btn"
+                  disabled={busy}
+                  onClick={() => void resume()}
+                  title="从检查点继续重试该回合"
+                >
+                  <Icon name="refresh" size={11} />
+                  重试
+                </button>
+                <button
+                  type="button"
+                  className="ghost-sm"
+                  disabled={busy}
+                  onClick={() => void retryFailedTurn()}
+                  title="截断失败回合并重发上一条用户消息"
+                >
+                  <Icon name="refresh" size={11} />
+                  重发上一回合
+                </button>
+              </div>
+            )}
           </div>
         </div>
       );
@@ -3865,6 +4931,18 @@ export default function App() {
       },
     },
   ];
+
+  const handleTitlebarMouseDown = useCallback((event: ReactMouseEvent) => {
+    beginAppWindowDragTracking(event);
+  }, []);
+
+  const handleTitlebarDoubleClick = useCallback((event: ReactMouseEvent) => {
+    if ((event.target as HTMLElement).closest('button, input, textarea, select, a, [data-no-drag]')) return;
+    void toggleTitlebarDoubleClickWindow().then((result) => {
+      if (result === 'restored') setWindowMaximized(false);
+      else if (result === 'maximized') setWindowMaximized(true);
+    });
+  }, []);
 
   if (!authStatus) {
     return (
@@ -3939,35 +5017,10 @@ export default function App() {
       <header
         className="titlebar"
         data-tauri-drag-region
-        onDoubleClick={(event) => {
-          if ((event.target as HTMLElement).closest('button')) return;
-          handleToggleMaximizeWindow();
-        }}
+        onMouseDown={handleTitlebarMouseDown}
+        onDoubleClick={handleTitlebarDoubleClick}
       >
         <div className="titlebar-left">
-          <div className="traffic">
-            <button
-              type="button"
-              className="t-red"
-              title="关闭窗口"
-              aria-label="关闭窗口"
-              onClick={() => void closeAppWindow()}
-            />
-            <button
-              type="button"
-              className="t-yellow"
-              title="最小化"
-              aria-label="最小化"
-              onClick={() => void minimizeAppWindow()}
-            />
-            <button
-              type="button"
-              className="t-green"
-              title={windowMaximized ? '还原窗口' : '最大化'}
-              aria-label={windowMaximized ? '还原窗口' : '最大化'}
-              onClick={() => handleToggleMaximizeWindow()}
-            />
-          </div>
           <div className="brand-badge" data-tauri-drag-region>
             <Icon name="sparkle" size={12} />
           </div>
@@ -4020,6 +5073,30 @@ export default function App() {
           >
             <Icon name="panel" size={15} />
           </button>
+          <span className="titlebar-sep" />
+          <div className="traffic">
+            <button
+              type="button"
+              className="t-red"
+              title="关闭窗口"
+              aria-label="关闭窗口"
+              onClick={() => void closeAppWindow()}
+            />
+            <button
+              type="button"
+              className="t-yellow"
+              title="最小化"
+              aria-label="最小化"
+              onClick={() => void minimizeAppWindow()}
+            />
+            <button
+              type="button"
+              className="t-green"
+              title={windowMaximized ? '还原窗口' : '最大化'}
+              aria-label={windowMaximized ? '还原窗口' : '最大化'}
+              onClick={() => handleToggleMaximizeWindow()}
+            />
+          </div>
         </div>
       </header>
 
@@ -4409,8 +5486,8 @@ export default function App() {
                     type="button"
                     className="btn-primary sm new-session-btn"
                     onClick={() => void createSession()}
-                    disabled={!ready || busy || switchingSession}
-                    title={busy ? '任务运行中，暂不能新建会话' : '新建会话'}
+                    disabled={!ready || switchingSession}
+                    title="新建会话（新会话可与当前任务并行运行）"
                   >
                     <Icon name="plus" size={11} />
                     新建会话
@@ -4427,17 +5504,17 @@ export default function App() {
                       return (
                         <div
                           key={session.id}
-                          className={`session-row ${active ? 'active' : ''}`}
+                          className={`session-row ${active ? 'active' : ''} ${session.busy ? 'running' : ''}`}
                           onContextMenu={(event) => sessionContextMenu(event, session, active)}
                         >
                           <button
                             type="button"
                             className="session-main"
                             onClick={() => {
-                              if (!active && !busy && !switchingSession) void switchSession(session.id);
+                              if (!active && !switchingSession) void switchSession(session.id);
                             }}
-                            disabled={busy || switchingSession}
-                            title={session.title}
+                            disabled={switchingSession}
+                            title={session.busy ? `${session.title}（任务运行中）` : session.title}
                           >
                             <span className="session-dot" />
                             <span className="session-text">
@@ -4445,6 +5522,7 @@ export default function App() {
                               <span className="session-time">
                                 {formatSessionTime(session.updatedAt)}
                                 {active ? ' · 当前' : ''}
+                                {session.busy ? ' · 运行中' : ''}
                               </span>
                             </span>
                           </button>
@@ -4461,9 +5539,9 @@ export default function App() {
                             <button
                               type="button"
                               className="session-action danger"
-                              title={active ? '当前会话不可删除' : '删除会话'}
+                              title={active ? '当前会话不可删除' : session.busy ? '任务运行中不可删除' : '删除会话'}
                               onClick={() => void deleteSession(session)}
-                              disabled={active || busy || switchingSession}
+                              disabled={active || session.busy === true || switchingSession}
                             >
                               <Icon name="close" size={11} />
                             </button>
@@ -4625,35 +5703,6 @@ export default function App() {
                     ))}
                   </div>
                   <div className="editor-actions">
-                    {activeFile && changedFiles[activeFile] && (
-                      <span className="changed-badge">
-                        <span className="dot" />
-                        已修改
-                      </span>
-                    )}
-                    {activeFile && <span className="lang-badge">{fileLanguage(activeFile)}</span>}
-                    {activeFile && (
-                      <>
-                        {activeDirty && <span className="unsaved-badge">未保存</span>}
-                        <button
-                          type="button"
-                          className="btn-primary sm save-btn"
-                          onClick={() => void saveFile(activeFile)}
-                          disabled={!activeDirty || saving}
-                        >
-                          <Icon name="check" size={11} />
-                          {saving ? '保存中' : '保存'}
-                        </button>
-                        <button
-                          type="button"
-                          className="ghost-sm"
-                          onClick={() => void cancelEdit(activeFile)}
-                          disabled={saving || !activeDirty}
-                        >
-                          取消
-                        </button>
-                      </>
-                    )}
                     {activeFile && inlineEdit && inlineEdit.hunks.length > 0 && (
                       <button
                         type="button"
@@ -4824,7 +5873,11 @@ export default function App() {
               <div className={`bottom-body ${bottomTab === 'terminal' ? 'terminal-body' : ''}`}>
                 {bottomTab === 'terminal' && (
                   <Suspense fallback={<div className="panel-empty">正在加载终端…</div>}>
-                    <TerminalPanel fontSize={uiPrefs.terminalFontSize} />
+                    <TerminalPanel
+                      fontSize={uiPrefs.terminalFontSize}
+                      themeKey={uiPrefs.theme}
+                      accentColor={uiPrefs.accentColor}
+                    />
                   </Suspense>
                 )}
                 {bottomTab === 'output' &&
@@ -4927,7 +5980,14 @@ export default function App() {
               </span>
             </div>
 
-            <div className="chat-scroll">
+            <div
+              className="chat-scroll"
+              ref={chatScrollRef}
+              onScroll={(event) => {
+                const el = event.currentTarget;
+                autoScrollRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+              }}
+            >
               {cards.length === 0 ? (
                 <div className="chat-welcome">
                   <div className="welcome-mark">
@@ -4957,7 +6017,29 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                cards.map((card, cardIndex) => renderCard(card, cardIndex))
+                (() => {
+                  const hiddenCount = Math.max(0, cards.length - visibleCardLimit);
+                  const visibleCards = hiddenCount > 0 ? cards.slice(-visibleCardLimit) : cards;
+                  const startIndex = cards.length - visibleCards.length;
+                  return (
+                    <>
+                      {hiddenCount > 0 && (
+                        <div className="chat-history-fold">
+                          <button
+                            type="button"
+                            className="ghost-sm"
+                            onClick={() =>
+                              setVisibleCardLimit((prev) => Math.min(cards.length, prev + 80))
+                            }
+                          >
+                            加载更早消息（已折叠 {hiddenCount} 条）
+                          </button>
+                        </div>
+                      )}
+                      {visibleCards.map((card, index) => renderCard(card, startIndex + index))}
+                    </>
+                  );
+                })()
               )}
               <div ref={chatEndRef} />
             </div>
@@ -5016,6 +6098,41 @@ export default function App() {
                       {budget.used} / {budget.limit || '-'} tok
                     </span>
                   </div>
+                  <div className="budget-row">
+                    <span>会话累计用量</span>
+                    <span>
+                      {formatTokenCount(usageStats.inputTokens)} in / {formatTokenCount(usageStats.outputTokens)} out
+                    </span>
+                  </div>
+                  <div className="budget-row">
+                    <span>费用估算</span>
+                    <span>{usageStats.hasPricing ? formatCost(usageStats.cost) : '未配置单价'}</span>
+                  </div>
+                  {usageStats.groups.map((group) => (
+                    <div className="budget-row" key={group.label}>
+                      <span>{group.label}</span>
+                      <span>
+                        {formatTokenCount(group.totalTokens)} tok
+                        {usageStats.hasPricing ? ` · ${formatCost(group.cost)}` : ''}
+                      </span>
+                    </div>
+                  ))}
+                  <div className="budget-row">
+                    <span>Token 配额</span>
+                    <span>
+                      {quota.maxTokens > 0
+                        ? `${formatTokenCount(usageStats.totalTokens)} / ${formatTokenCount(quota.maxTokens)} (${quotaTokenPct ?? 0}%)`
+                        : '不限'}
+                    </span>
+                  </div>
+                  {quota.maxToolCalls > 0 && (
+                    <div className="budget-row">
+                      <span>工具调用配额</span>
+                      <span>
+                        {usageStats.toolCalls} / {quota.maxToolCalls} 次
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
               {changeRows.length > 0 && (
@@ -5077,23 +6194,136 @@ export default function App() {
                   )}
                 </div>
               )}
+              {accessMenuOpen && (
+                <div className="access-panel" role="dialog" aria-label="访问权限设置">
+                  <div className="access-popover-head">
+                    <span className="access-popover-title">如何批准 Agent 的操作？</span>
+                    <div className="access-panel-actions">
+                      <button
+                        type="button"
+                        className="access-learn"
+                        onClick={() => {
+                          setAccessMenuOpen(false);
+                          setSettingsOpen(true);
+                        }}
+                      >
+                        了解更多
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn tiny"
+                        title="关闭"
+                        onClick={() => setAccessMenuOpen(false)}
+                      >
+                        <Icon name="close" size={11} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="access-options">
+                    {ACCESS_MODE_OPTIONS.map((option) => {
+                      const selected = accessMode === option.mode;
+                      return (
+                        <button
+                          key={option.mode}
+                          type="button"
+                          className={`access-option access-option-${option.mode} ${selected ? 'selected' : ''}`}
+                          onClick={() => void changeAccessMode(option.mode)}
+                          aria-pressed={selected}
+                        >
+                          <span className="access-option-text">
+                            <strong>{option.label}</strong>
+                            <span>{option.description}</span>
+                          </span>
+                          {selected && (
+                            <span className="access-option-check">
+                              <Icon name="check" size={14} />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              {visibleQueue.length > 0 && (
+                <div className="composer-queue" role="list" aria-label="待发送队列">
+                  <div className="composer-queue-head">
+                    <Icon name="clock" size={11} />
+                    <span>待发送队列（{visibleQueue.length}）· 当前任务结束后自动发送</span>
+                  </div>
+                  {visibleQueue.map((item, index) => (
+                    <div key={item.id} className="composer-queue-item" role="listitem">
+                      <span className="composer-queue-index">{index + 1}</span>
+                      <span className="composer-queue-text" title={item.text}>
+                        {item.text}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-btn tiny"
+                        title="从队列移除"
+                        onClick={() => removeQueued(item.id)}
+                      >
+                        <Icon name="close" size={10} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="composer" onContextMenu={(event) => composerContextMenu(event)}>
                 <ComposerEditor
                   ref={composerRef}
-                  disabled={busy}
                   placeholder={tr('composer.placeholder', { mode: selectedAgent.name })}
                   filePaths={filePaths}
+                  recentFiles={recentFiles}
                   skills={skills}
                   mcpServers={mcpServers}
-                  onChange={setPrompt}
+                  symbolOptions={workspaceSymbols}
+                  onImageFile={attachImageFile}
+                  onChange={handleComposerChange}
                   onSubmit={() => void send()}
                 />
+                {(prompt.trim().length > 0 || composerBlocks.length > 0 || busy) && (
+                  <div className="composer-status" role="status">
+                    <span className="draft-token-chip" title="按字符粗估的草稿 tokens">
+                      草稿 ≈ {draftTokens} tokens
+                    </span>
+                    {busy && <span className="draft-status-chip info">运行中 · Enter 将加入待发送队列</span>}
+                    {composerInsights.map((chip) => (
+                      <span key={chip.key} className={`draft-status-chip ${chip.tone}`}>
+                        {chip.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <div className="composer-bar">
                   <div className="composer-left">
                     <span className="context-chip" title="当前工作区上下文">
                       <span className="chip-dot accent" />
                       @workspace
                     </span>
+                    <button
+                      type="button"
+                      className="icon-btn tiny composer-image-btn"
+                      title={
+                        info?.vision === false
+                          ? '添加图片（当前模型不支持图像输入，仅作为附件记录）；也可直接粘贴截图'
+                          : '添加图片（支持直接粘贴截图）'
+                      }
+                      onClick={() => imageInputRef.current?.click()}
+                    >
+                      <Icon name="file" size={12} />
+                    </button>
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      style={{ display: 'none' }}
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        event.target.value = '';
+                        if (file) void attachImageAndInsert(file);
+                      }}
+                    />
                     <div className="access-control">
                       <button
                         type="button"
@@ -5108,53 +6338,6 @@ export default function App() {
                         {accessModeLabel(accessMode)}
                         <Icon name="chevronDown" size={10} />
                       </button>
-                      {accessMenuOpen && (
-                        <>
-                          <div
-                            className="access-popover-backdrop"
-                            onClick={() => setAccessMenuOpen(false)}
-                          />
-                          <div className="access-popover" role="dialog" aria-label="访问权限设置">
-                            <div className="access-popover-head">
-                              <span className="access-popover-title">如何批准 Agent 的操作？</span>
-                              <button
-                                type="button"
-                                className="access-learn"
-                                onClick={() => {
-                                  setAccessMenuOpen(false);
-                                  setSettingsOpen(true);
-                                }}
-                              >
-                                了解更多
-                              </button>
-                            </div>
-                            <div className="access-options">
-                              {ACCESS_MODE_OPTIONS.map((option) => {
-                                const selected = accessMode === option.mode;
-                                return (
-                                  <button
-                                    key={option.mode}
-                                    type="button"
-                                    className={`access-option access-option-${option.mode} ${selected ? 'selected' : ''}`}
-                                    onClick={() => void changeAccessMode(option.mode)}
-                                    aria-pressed={selected}
-                                  >
-                                    <span className="access-option-text">
-                                      <strong>{option.label}</strong>
-                                      <span>{option.description}</span>
-                                    </span>
-                                    {selected && (
-                                      <span className="access-option-check">
-                                        <Icon name="check" size={14} />
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </>
-                      )}
                     </div>
                     <button
                       type="button"
@@ -5193,6 +6376,26 @@ export default function App() {
                         恢复
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className={`usage-chip ${quotaTokenPct !== null && quotaTokenPct >= 85 ? 'warn' : ''}`}
+                      onClick={() => setShowBudgetDetails((prev) => !prev)}
+                      title="会话 Token 用量、费用估算与配额（点击查看详情）"
+                    >
+                      <span>{formatTokenCount(usageStats.totalTokens)} tok</span>
+                      {usageStats.hasPricing && (
+                        <>
+                          <span className="usage-sep">·</span>
+                          <span>{formatCost(usageStats.cost)}</span>
+                        </>
+                      )}
+                      {quotaTokenPct !== null && (
+                        <>
+                          <span className="usage-sep">·</span>
+                          <span>配额 {quotaTokenPct}%</span>
+                        </>
+                      )}
+                    </button>
                     <TokenRing
                       used={budget.used}
                       limit={budget.limit}
@@ -5276,6 +6479,11 @@ export default function App() {
           <span className="status-item" title="摘要模型">
             摘要 {info?.summaryModel ?? 'off'}
           </span>
+          {activeFile && (
+            <span className="status-item" title={`当前文件类型：${fileLanguage(activeFile)}`}>
+              {fileLanguage(activeFile)}
+            </span>
+          )}
           <button
             type="button"
             className="status-item status-btn"
@@ -5293,10 +6501,14 @@ export default function App() {
         <SettingsPanel
           uiPrefs={uiPrefs}
           onApplyUiPrefs={(next) => {
+            applyTheme(next.theme, next.accentColor);
             setUiPrefs(next);
             saveUiPrefs(next);
           }}
-          onSaved={() => void loadAgentSettings()}
+          onSaved={() => {
+            void loadAgentSettings();
+            void loadBlockSources();
+          }}
           onClose={() => {
             setSettingsOpen(false);
             void loadAgentSettings();

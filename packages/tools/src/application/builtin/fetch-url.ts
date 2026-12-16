@@ -168,7 +168,7 @@ export const fetchUrlTool: ToolDef = {
     const startedAt = Date.now();
     const rawUrl = String(input.url ?? '').trim();
     if (rawUrl.length === 0) throw new Error('url 不能为空');
-    const allowlist = parseFetchAllowlist(process.env.LOOM_FETCH_ALLOWLIST);
+    const allowlist = parseFetchAllowlist(ctx.webSearch?.allowlist ?? process.env.LOOM_FETCH_ALLOWLIST);
     let current = validateFetchUrl(rawUrl, allowlist);
     const fetchImpl = ctx.fetch ?? fetch;
     const timeoutSignal = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);

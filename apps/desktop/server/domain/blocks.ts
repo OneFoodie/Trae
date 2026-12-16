@@ -1,4 +1,18 @@
-/** 输入块（文件 / Skill / MCP）的领域类型与纯解析规则。 */
+/** 输入块（文件 / Skill / MCP / 图片）的领域类型与纯解析规则。 */
+import type {
+  InputSegment,
+  StructuredInput,
+  UserBlock,
+  UserBlockKind,
+} from '../../shared/input-blocks.ts';
+
+export type { InputSegment, StructuredInput, UserBlock, UserBlockKind };
+export {
+  buildComposerPayload,
+  normalizeSegmentsText,
+  parseStructuredInput,
+  serializeSegments,
+} from '../../shared/input-blocks.ts';
 
 export interface SkillInfo {
   name: string;
@@ -9,6 +23,12 @@ export interface SkillInfo {
 export interface McpServerInfo {
   name: string;
   transport: string;
+  /** 运行时连接状态（热更新连接后填充）。 */
+  connected?: boolean;
+  tools?: number;
+  /** 连接状态：idle 未连接 / connecting 连接中 / connected 已连接 / failed 失败。 */
+  state?: string;
+  error?: string;
 }
 
 export interface BlockMarkers {
@@ -17,13 +37,8 @@ export interface BlockMarkers {
   mcp: string[];
 }
 
-export interface UserBlock {
-  kind: 'skill' | 'mcp';
-  value: string;
-}
-
-const SKILL_MARKER = /\[skill:([A-Za-z0-9._-]+)\]/g;
-const MCP_MARKER = /\[mcp:([A-Za-z0-9._-]+)\]/g;
+const SKILL_MARKER = /\[skill:([^\]\s]+)\]/g;
+const MCP_MARKER = /\[mcp:([^\]\s]+)\]/g;
 
 export function parseFrontMatter(raw: string): { meta: Record<string, string>; body: string } {
   const normalized = raw.replace(/^\uFEFF/, '');
@@ -74,7 +89,7 @@ export function extractBlockMarkers(prompt: string): BlockMarkers {
   return { text, skills: [...skills], mcp: [...mcp] };
 }
 
-/** 把用户消息里的 skill / mcp 标记解析为结构化块，供消息列表展示且不丢失。 */
+/** 把用户消息里的 skill / mcp 标记解析为结构化块，供消息列表展示且不丢失（旧协议兼容）。 */
 export function parseUserBlocks(prompt: string): UserBlock[] {
   const { skills, mcp } = extractBlockMarkers(prompt);
   return [

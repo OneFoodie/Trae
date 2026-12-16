@@ -28,12 +28,16 @@ export interface CodeSearcher {
   search(query: string, opts?: { limit?: number; path?: string }): Promise<CodeSearchHit[]>;
 }
 
+export type SubagentKind = 'explorer' | 'reviewer' | 'editor' | 'general';
+
 export interface SpawnAgentInput {
   task: string;
   paths?: string[];
   maxSteps?: number;
   /** readonly：只读 Explorer；general：通用任务代理（可读写/执行，遵守策略与审批）。默认 general。 */
   mode?: 'readonly' | 'general';
+  /** F-21 子代理类型：explorer/reviewer 只读，editor/general 可写。 */
+  kind?: SubagentKind;
 }
 
 export interface AskUserInput {
@@ -68,6 +72,8 @@ export interface ToolContext {
   ) => Promise<{ ok: boolean; text: string }>;
   listSkills?: () => readonly SkillCatalogItem[];
   loadSkill?: (name: string) => Promise<LoadedSkill | null>;
+  /** 联网搜索/抓取的运行时配置（来自设置热更新，优先于环境变量）。 */
+  webSearch?: { endpoint?: string; allowlist?: string };
   fetch?: typeof fetch;
   toolCallId?: string;
   signal?: AbortSignal;

@@ -29,14 +29,41 @@ export async function handleWorkspaceRoutes(
     res.socket?.setNoDelay(true);
     res.flushHeaders?.();
     res.write(': connected\n\n');
-    const sinceSeq = Number(url.searchParams.get('sinceSeq') ?? 0) || 0;
+    const headerLastEventId = req.headers['last-event-id'];
+    const lastEventHeader = Array.isArray(headerLastEventId)
+      ? headerLastEventId[0]
+      : headerLastEventId;
+    const sinceSeq = Math.max(
+      Number(url.searchParams.get('sinceSeq') ?? 0) || 0,
+      Number(lastEventHeader ?? 0) || 0,
+    );
     for (const event of ctx.getRuntime().events) {
-      if (((event as { seq?: number }).seq ?? 0) > sinceSeq) {
-        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      const seq = (event as { seq?: number }).seq;
+      if ((seq ?? 0) > sinceSeq) {
+        const idLine = typeof seq === 'number' && seq > 0 ? `id: ${seq}\n` : '';
+        res.write(`${idLine}data: ${JSON.stringify(event)}\n\n`);
       }
     }
     ctx.sseClients.add(res);
-    req.on('close', () => ctx.sseClients.delete(res));
+    // 定期发送 SSE 注释帧作为心跳，避免长连接空闲被代理/运行时断开。
+    const heartbeatRaw = Number(process.env.LOOM_SSE_HEARTBEAT_MS ?? 15_000);
+    const heartbeatMs = Number.isFinite(heartbeatRaw) && heartbeatRaw > 0 ? Math.max(50, heartbeatRaw) : 15_000;
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded) return;
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        ctx.sseClients.delete(res);
+      }
+    }, heartbeatMs);
+    heartbeat.unref?.();
+    const cleanup = (): void => {
+      clearInterval(heartbeat);
+      ctx.sseClients.delete(res);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
     return true;
   }
   if (req.method === 'GET' && pathname === '/api/search') {

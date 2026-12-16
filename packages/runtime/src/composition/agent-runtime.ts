@@ -12,7 +12,6 @@ import { createSandbox, type CloudHypervisorConfig, type RemoteVmConfig, type Sa
 import {
   createBuiltinRegistry,
   loadMcpServersFromEnv,
-  McpManager,
   type McpServerConfig,
   type ToolRegistry,
 } from '@loom/tools';
@@ -70,6 +69,11 @@ export interface AgentRuntimeOptions {
   /** Critic 审阅执行器（由 Gateway 提供，按触发策略返回 null 跳过）。 */
   critic?: (input: CriticInput) => Promise<CriticResult | null>;
   quota?: QuotaLimits;
+  /** 单轮工具调用总时长预算（毫秒）。 */
+  toolRoundBudgetMs?: number;
+  /** F-21 子代理最大并发数与单子代理最大步数预算。 */
+  subagentMaxConcurrent?: number;
+  subagentMaxSteps?: number;
   sessionId?: string;
   approval?: ApprovalHandler;
   askUser?: AskUserHandler;
@@ -154,13 +158,18 @@ export function resolveRuntimeDeps(opts: AgentRuntimeOptions): AgentRuntimeDeps 
     ...(opts.projectMemory !== undefined ? { projectMemory: opts.projectMemory } : {}),
     retrievalEnabled: opts.retrieval ?? true,
     retrievalLimit: Math.max(0, Math.min(20, opts.retrievalLimit ?? 5)),
-    ...(mcpConfigs.length > 0 ? { mcpManager: new McpManager(mcpConfigs) } : {}),
+    ...(mcpConfigs.length > 0 ? { mcpServers: mcpConfigs } : {}),
     ...(opts.critic ? { critic: opts.critic } : {}),
     ...(checkpointStore ? { checkpointStore } : {}),
     ...(opts.auditLogPath ? { auditLog: new JsonlAuditLog(opts.auditLogPath) } : {}),
     ...(opts.traceLogPath ? { traceRecorder: createTraceRecorder(opts.traceLogPath) } : {}),
     auditUser: opts.auditUser ?? process.env.USER ?? process.env.USERNAME ?? 'local',
     ...(opts.quota ? { quota: opts.quota } : {}),
+    ...(opts.toolRoundBudgetMs !== undefined ? { toolRoundBudgetMs: opts.toolRoundBudgetMs } : {}),
+    ...(opts.subagentMaxConcurrent !== undefined
+      ? { subagentMaxConcurrent: opts.subagentMaxConcurrent }
+      : {}),
+    ...(opts.subagentMaxSteps !== undefined ? { subagentMaxSteps: opts.subagentMaxSteps } : {}),
     ...(opts.initialHistory ? { initialHistory: opts.initialHistory } : {}),
     ...(globalSkills.length > 0 ? { globalSkills } : {}),
     ...(opts.getAccessMode ? { getAccessMode: opts.getAccessMode } : {}),

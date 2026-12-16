@@ -39,6 +39,8 @@ export interface ToolExecutionHost {
   getAccessMode?: () => AccessMode;
   reviewApproval?: ApprovalReviewer;
   artifactThresholdBytes: number;
+  /** 单轮工具调用总时长预算（毫秒）；超出后未执行的调用返回结构化预算错误。默认 5 分钟。 */
+  toolRoundBudgetMs?: number;
   emit: <T extends EventType>(type: T, data: EventMap[T]) => void;
   setState: (state: SessionState) => void;
   pushHistory: (message: ModelMessage) => void;
@@ -63,8 +65,16 @@ export class ToolExecutionService {
   }
 
   /** 未实际执行（配额/策略等）的工具调用也走统一结果外置与事件发布。 */
-  processRejectedCall(call: ToolCall, summary: string, retryable = false): ProcessedToolResult {
-    const processed = this.processResult(call, this.errorResult(summary, retryable));
+  processRejectedCall(
+    call: ToolCall,
+    summary: string,
+    retryable = false,
+    error?: { code: string; suggested_action?: string; context?: Record<string, unknown> },
+  ): ProcessedToolResult {
+    const processed = this.processResult(
+      call,
+      this.errorResult(summary, retryable, error?.code ?? 'TOOL_REJECTED', error?.suggested_action, error?.context),
+    );
     this.emitToolResult(call, processed.result);
     return processed;
   }
@@ -157,7 +167,12 @@ export class ToolExecutionService {
       }
 
       if (risk === 'deny') {
-        const result = this.errorResult(`策略拒绝: ${policy.reason}`);
+        const result = this.errorResult(
+          `策略拒绝: ${policy.reason}`,
+          false,
+          'TOOL_POLICY_DENIED',
+          '换用允许的工具或调整操作范围',
+        );
         this.recordToolResult(call, result, results);
         continue;
       }
@@ -177,12 +192,28 @@ export class ToolExecutionService {
               reason: policy.reason,
               command,
             });
-          } catch {
+          } catch (err) {
+            host.emit('approval.fallback', {
+              callId: call.callId,
+              reason: 'review_error',
+              detail: `自动审批审核失败，已回退人工确认：${err instanceof Error ? err.message : String(err)}`,
+            });
             reviewed = 'ask';
           }
+        } else if (mode === 'auto') {
+          host.emit('approval.fallback', {
+            callId: call.callId,
+            reason: 'reviewer_missing',
+            detail: '未配置自动审批审核模型/Key，已回退人工确认',
+          });
         }
         if (reviewed === 'deny') {
-          const result = this.errorResult(`自动审批拒绝: ${policy.reason}`);
+          const result = this.errorResult(
+            `自动审批拒绝: ${policy.reason}`,
+            false,
+            'TOOL_APPROVAL_DENIED',
+            '调整操作方式或征求用户明确同意',
+          );
           this.recordToolResult(call, result, results);
           continue;
         }
@@ -211,13 +242,23 @@ export class ToolExecutionService {
               approved = false;
             }
             if (!approved) {
-              const result = this.errorResult(`审批被拒绝: ${policy.reason}`);
+              const result = this.errorResult(
+                `审批被拒绝: ${policy.reason}`,
+                false,
+                'TOOL_APPROVAL_DENIED',
+                '调整操作方式或征求用户明确同意',
+              );
               this.recordToolResult(call, result, results);
               continue;
             }
             host.setState('tool_running');
           } else if (!remembered) {
-            const result = this.errorResult(`审批被拒绝（本会话已记住）: ${policy.reason}`);
+            const result = this.errorResult(
+              `审批被拒绝（本会话已记住）: ${policy.reason}`,
+              false,
+              'TOOL_APPROVAL_DENIED',
+              '调整操作方式或征求用户明确同意',
+            );
             this.recordToolResult(call, result, results);
             continue;
           }
@@ -246,9 +287,22 @@ export class ToolExecutionService {
       }
     }
 
+    const roundBudgetMs = host.toolRoundBudgetMs ?? 300_000;
+    const roundStartedAt = Date.now();
     for (const { call } of serial) {
       if (signal.aborted) {
-        const result = this.errorResult('任务已中断，命令未执行');
+        const result = this.errorResult('任务已中断，命令未执行', false, 'TOOL_ABORTED', '任务被取消，未执行该调用');
+        this.recordToolResult(call, result, results);
+        continue;
+      }
+      if (Date.now() - roundStartedAt > roundBudgetMs) {
+        const result = this.errorResult(
+          `本轮工具调用时长预算已用尽（${roundBudgetMs}ms），未执行 ${call.tool}`,
+          false,
+          'TOOL_BUDGET_EXCEEDED',
+          '拆分任务或下一轮再继续未完成的调用',
+          { tool: call.tool, roundBudgetMs },
+        );
         this.recordToolResult(call, result, results);
         continue;
       }
@@ -338,6 +392,7 @@ export class ToolExecutionService {
       summary: raw.summary,
       content: raw.content,
       artifacts: raw.artifacts,
+      ...(raw.error ? { error: raw.error } : {}),
     });
     // read_artifact 本身是回取入口，已被工具输出上限约束，不再二次外置避免循环引用。
     if (call.tool !== 'read_artifact' && Buffer.byteLength(fullJson, 'utf8') > this.host.artifactThresholdBytes) {
@@ -346,6 +401,7 @@ export class ToolExecutionService {
       const compact = JSON.stringify({
         ok: raw.ok,
         summary: raw.summary,
+        ...(raw.error ? { error: raw.error } : {}),
         truncatedToArtifact: true,
         artifacts: artifactList,
         hint: `输出过大，已外置为 ${ref.id}；可调用 read_artifact 回取完整内容`,
@@ -367,15 +423,28 @@ export class ToolExecutionService {
       ok: result.ok,
       summary: result.summary,
       artifacts: result.artifacts,
+      ...(result.error ? { error: result.error } : {}),
     });
   }
 
-  private errorResult(summary: string, retryable = false): ToolResult {
+  private errorResult(
+    summary: string,
+    retryable = false,
+    code = 'TOOL_FAILED',
+    suggestedAction?: string,
+    context?: Record<string, unknown>,
+  ): ToolResult {
     return {
       ok: false,
       summary,
       content: [],
       retryable,
+      error: {
+        code,
+        retryable,
+        ...(suggestedAction ? { suggested_action: suggestedAction } : {}),
+        ...(context ? { context } : {}),
+      },
       metrics: { ms: 0, bytes: 0, truncated: false },
     };
   }

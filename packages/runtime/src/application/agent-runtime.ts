@@ -1,31 +1,36 @@
-import type {
-  AccessMode,
-  AnyLoomEvent,
-  BudgetSnapshot,
-  EventMap,
-  EventType,
-  FileEditSummary,
-  ModelMessage,
-  ModelProvider,
-  ProviderStatus,
-  SessionState,
-  TodoItem,
-  ToolCall,
-  ToolResult,
-  Usage,
+import {
+  classifyModelError,
+  type AccessMode,
+  type AnyLoomEvent,
+  type BudgetSnapshot,
+  type EventMap,
+  type EventType,
+  type FileEditSummary,
+  type ModelMessage,
+  type ModelProvider,
+  type ProviderStatus,
+  type SessionState,
+  type TodoItem,
+  type ToolCall,
+  type ToolResult,
+  type Usage,
 } from '@loom/protocol';
 import {
   ContextEngine,
   type ContextReference,
   type ContextSkill,
   type ContextSnippet,
+  type StructuredSummarizer,
 } from '@loom/context';
 import { PatchEngine, type UndoAllResult, type UndoResult } from '@loom/patch';
 import { CodeIndex } from '@loom/indexer';
 import type { Sandbox } from '@loom/sandbox';
+import { McpManager } from '@loom/tools';
 import type {
   LoadedSkill,
-  McpManager,
+  McpServerConfig,
+  McpServerStatus,
+  SpawnAgentInput,
   ToolContext,
   ToolRegistry,
   ToolSearchEntry,
@@ -44,6 +49,7 @@ import type {
 } from '../domain/ports.ts';
 import { quotaExceeded, type QuotaLimits } from '../domain/quota.ts';
 import { isSensitiveSkillName, parseSkillDocument } from '../domain/skill.ts';
+import { resolveSubagentProfile } from '../domain/subagent-conclusion.ts';
 import { addUsage, approvalKey, describeCall, stableStringify, TurnStallDetector } from '../domain/task-loop.ts';
 import type {
   ApprovalHandler,
@@ -83,12 +89,19 @@ export interface AgentRuntimeDeps {
   retrievalEnabled: boolean;
   retrievalLimit: number;
   mcpManager?: McpManager;
+  /** 初始 MCP 配置（未直接提供 mcpManager 时由运行时创建管理器，支持后续热更新）。 */
+  mcpServers?: readonly McpServerConfig[];
   critic?: (input: CriticInput) => Promise<CriticResult | null>;
   checkpointStore?: CheckpointStore;
   auditLog?: AuditLogPort;
   traceRecorder?: TraceRecorder;
   auditUser: string;
   quota?: QuotaLimits;
+  /** F-21 子代理最大并发数与单子代理最大步数预算。 */
+  subagentMaxConcurrent?: number;
+  subagentMaxSteps?: number;
+  /** 单轮工具调用总时长预算（毫秒）。 */
+  toolRoundBudgetMs?: number;
   initialHistory?: readonly ModelMessage[];
   /** 组合根注入的全局技能（如本地 Trae 用户/内置/插件技能）。 */
   globalSkills?: readonly LoadedSkill[];
@@ -104,12 +117,12 @@ export class AgentRuntimeCore {
   readonly sandbox: Sandbox;
   readonly registry: ToolRegistry;
   readonly context: ContextEngine;
-  readonly provider: ModelProvider;
+  provider: ModelProvider;
   readonly artifacts: ArtifactRepository;
   readonly patch: PatchEngine;
-  readonly codeIndex: CodeIndex;
+  codeIndex: CodeIndex;
   private readonly artifactThresholdBytes: number;
-  private readonly subagentProvider: ModelProvider | undefined;
+  private subagentProvider: ModelProvider | undefined;
   private readonly approval: ApprovalHandler;
   private readonly askUserHandler: AskUserHandler | undefined;
   private readonly policyMode: PolicyMode;
@@ -121,7 +134,10 @@ export class AgentRuntimeCore {
   private readonly retrievalEnabled: boolean;
   private readonly retrievalLimit: number;
   private readonly activatedTools = new Set<string>();
-  private readonly mcpManager: McpManager | undefined;
+  private mcpManager: McpManager | undefined;
+  private mcpConfigSignature: string | undefined;
+  private mcpConfigs: McpServerConfig[] = [];
+  private webSearchConfig: { endpoint?: string; allowlist?: string } = {};
   private readonly critic: ((input: CriticInput) => Promise<CriticResult | null>) | undefined;
   private providerStatusKey = '';
   private readonly checkpointStore?: CheckpointStore;
@@ -129,7 +145,9 @@ export class AgentRuntimeCore {
   private readonly auditLog: AuditLogPort | undefined;
   private readonly traceRecorder: TraceRecorder | undefined;
   private readonly auditUser: string;
-  private readonly quota: QuotaLimits | undefined;
+  private quota: QuotaLimits | undefined;
+  private subagentMaxConcurrent = 2;
+  private subagentMaxSteps = 6;
   private readonly globalSkills: readonly LoadedSkill[];
   private readonly getAccessMode: () => AccessMode;
   private readonly reviewApproval: ApprovalReviewer | undefined;
@@ -167,12 +185,27 @@ export class AgentRuntimeCore {
     this.retrievalEnabled = deps.retrievalEnabled;
     this.retrievalLimit = deps.retrievalLimit;
     this.mcpManager = deps.mcpManager;
+    if (deps.mcpServers) {
+      this.mcpConfigs = deps.mcpServers.map((config) => ({ ...config }));
+    }
+    if (!deps.mcpManager && deps.mcpServers && deps.mcpServers.length > 0) {
+      this.mcpManager = new McpManager(deps.mcpServers.map((config) => ({ ...config })));
+      this.mcpConfigSignature = JSON.stringify(deps.mcpServers);
+    } else if (deps.mcpManager && deps.mcpServers) {
+      this.mcpConfigSignature = JSON.stringify(deps.mcpServers);
+    }
     this.critic = deps.critic;
     this.checkpointStore = deps.checkpointStore;
     this.auditLog = deps.auditLog;
     this.traceRecorder = deps.traceRecorder;
     this.auditUser = deps.auditUser;
     this.quota = deps.quota;
+    if (deps.subagentMaxConcurrent !== undefined) {
+      this.subagentMaxConcurrent = Math.max(1, Math.min(16, Math.floor(deps.subagentMaxConcurrent)));
+    }
+    if (deps.subagentMaxSteps !== undefined) {
+      this.subagentMaxSteps = Math.max(1, Math.min(12, Math.floor(deps.subagentMaxSteps)));
+    }
     this.globalSkills = deps.globalSkills ?? [];
     this.getAccessMode = deps.getAccessMode ?? (() => 'manual');
     this.reviewApproval = deps.reviewApproval;
@@ -189,6 +222,7 @@ export class AgentRuntimeCore {
       getAccessMode: () => this.getAccessMode(),
       ...(this.reviewApproval ? { reviewApproval: this.reviewApproval } : {}),
       artifactThresholdBytes: this.artifactThresholdBytes,
+      ...(deps.toolRoundBudgetMs !== undefined ? { toolRoundBudgetMs: deps.toolRoundBudgetMs } : {}),
       emit: (type, data) => this.emit(type, data),
       setState: (state) => this.setState(state),
       pushHistory: (message) => this.history.push(message),
@@ -207,6 +241,28 @@ export class AgentRuntimeCore {
     return this.todo;
   }
 
+  get budget(): BudgetSnapshot {
+    return this.lastBudget;
+  }
+
+  /** 手动压缩上下文（/compact）：把历史按用户回合切分并摘要旧内容，保留最近一段。 */
+  async compactHistory(): Promise<BudgetSnapshot> {
+    if (this.history.length === 0) return this.lastBudget;
+    const assembled = await this.context.assembleAsync({ history: this.history, forceCompact: true });
+    if (assembled.budget.compacted) {
+      this.history.length = 0;
+      this.history.push(...assembled.persistent);
+    }
+    this.lastBudget = assembled.budget;
+    this.emit('budget.update', {
+      used: assembled.budget.used,
+      limit: assembled.budget.limit,
+      compacted: assembled.budget.compacted,
+      ...(assembled.budget.breakdown ? { breakdown: assembled.budget.breakdown } : {}),
+    });
+    return this.lastBudget;
+  }
+
   async close(): Promise<void> {
     this.mcpManager?.close();
     try {
@@ -220,6 +276,83 @@ export class AgentRuntimeCore {
   /** 统一环境变量注入 API（F-05）：后续所有沙箱命令都会携带注入变量。 */
   setEnv(key: string, value: string): void {
     this.sandbox.setEnv(key, value);
+  }
+
+  /** 热更新 MCP 服务器配置：配置变化时重建并连接；下一条消息生效，不打断当前任务。 */
+  async ensureMcpServers(configs: readonly McpServerConfig[], opts: { force?: boolean } = {}): Promise<void> {
+    const signature = JSON.stringify(configs);
+    this.mcpConfigs = configs.map((config) => ({ ...config }));
+    if (signature !== this.mcpConfigSignature) {
+      this.mcpManager?.close();
+      this.mcpConfigSignature = signature;
+      this.mcpManager =
+        configs.length > 0 ? new McpManager(configs.map((config) => ({ ...config }))) : undefined;
+      this.activatedTools.delete('mcp_call');
+    }
+    if (this.mcpManager) {
+      try {
+        if (opts.force) await this.mcpManager.reconnect();
+        else await this.mcpManager.connect();
+      } catch (err) {
+        console.error('[loom] MCP 初始化失败:', err instanceof Error ? err.message : err);
+      }
+    }
+  }
+
+  /** 手动/配置变更探活：重新连接全部已配置 MCP 服务器并返回最新状态。 */
+  async probeMcpServers(): Promise<McpServerStatus[]> {
+    await this.ensureMcpServers(this.mcpConfigs, { force: true });
+    return this.getMcpStatuses();
+  }
+
+  getMcpStatuses(): McpServerStatus[] {
+    return this.mcpManager?.getStatuses() ?? [];
+  }
+
+  /** 热更新会话配额（下一条消息生效）。 */
+  setQuota(limits: QuotaLimits | undefined): void {
+    this.quota = limits;
+  }
+
+  /** 热更新模型 Provider（设置变更后下一条消息生效，不打断当前任务）。 */
+  setProvider(provider: ModelProvider): void {
+    this.provider = provider;
+    this.providerStatusKey = '';
+  }
+
+  /** 热更新摘要器（上下文压缩使用最新设置）。 */
+  setSummarizer(summarizer: StructuredSummarizer | undefined): void {
+    this.context.setSummarizer(summarizer);
+  }
+
+  /** 热更新代码索引/检索栈（embedding/rerank 设置变更后下一条消息生效）。 */
+  setCodeIndex(codeIndex: CodeIndex): void {
+    this.codeIndex = codeIndex;
+  }
+
+  /** 热更新子代理/探索角色模型（F-20 按角色模型路由）。 */
+  setSubagentProvider(provider: ModelProvider | undefined): void {
+    this.subagentProvider = provider;
+  }
+
+  /** 热更新子代理并发与步数预算（F-21 多代理编排，下一条消息生效）。 */
+  setSubagentLimits(limits: { maxConcurrent?: number; maxSteps?: number }): void {
+    if (limits.maxConcurrent !== undefined) {
+      this.subagentMaxConcurrent = Math.max(1, Math.min(16, Math.floor(limits.maxConcurrent)));
+    }
+    if (limits.maxSteps !== undefined) {
+      this.subagentMaxSteps = Math.max(1, Math.min(12, Math.floor(limits.maxSteps)));
+    }
+  }
+
+  /** 热更新联网工具配置：启用后 web_search 进入常驻工具表，关闭则彻底禁用。 */
+  configureWebSearch(config: { enabled: boolean; endpoint?: string; allowlist?: string }): void {
+    this.webSearchConfig = {
+      ...(config.endpoint ? { endpoint: config.endpoint } : {}),
+      ...(config.allowlist !== undefined ? { allowlist: config.allowlist } : {}),
+    };
+    this.registry.setDisabled('web_search', !config.enabled);
+    if (config.enabled) this.registry.setDeferred('web_search', false);
   }
 
   undoLastEdit(): UndoResult {
@@ -280,6 +413,7 @@ export class AgentRuntimeCore {
     const maxSteps = opts.maxSteps ?? this.maxSteps;
     const maxReplans = opts.maxReplans ?? this.maxReplans;
     let replanAttempts = 0;
+    let toolArgRetries = 0;
     let todoReminders = 0;
     const stallDetector = new TurnStallDetector();
     const controller = new AbortController();
@@ -328,7 +462,13 @@ export class AgentRuntimeCore {
       );
       openCalls = checkpoint.openCalls;
     } else {
-      this.history.push({ role: 'user', content: userText ?? '' });
+      this.history.push({
+        role: 'user',
+        content: userText ?? '',
+        ...(opts.images && opts.images.length > 0
+          ? { images: opts.images.map((image) => ({ ...image })) }
+          : {}),
+      });
     }
 
     const projectRules =
@@ -348,14 +488,103 @@ export class AgentRuntimeCore {
         console.error('[loom] MCP 初始化失败:', err instanceof Error ? err.message : err);
       }
     }
-    const toolCtx: ToolContext = {
-      workspace: this.sandbox.workspace,
-      sandbox: this.sandbox,
-      artifacts: this.artifacts,
-      patch: this.patch,
-      search: this.codeIndex,
-      spawnAgent: (input) =>
-        runSubagent(
+    const subagentApproval = async (request: {
+      callId: string;
+      tool: string;
+      input: Record<string, unknown>;
+      reason: string;
+    }): Promise<boolean | { approved: boolean; remember?: boolean }> => {
+      const call: ToolCall = { callId: request.callId, tool: request.tool, input: request.input };
+      const accessMode = this.getAccessMode();
+      if (accessMode === 'full') return { approved: true };
+      if (accessMode === 'auto' && this.reviewApproval) {
+        try {
+          const reviewed = await this.reviewApproval({
+            callId: request.callId,
+            tool: request.tool,
+            input: request.input,
+            reason: request.reason,
+            command: describeCall(call),
+          });
+          if (reviewed === 'approve') return { approved: true };
+          if (reviewed === 'deny') return { approved: false };
+        } catch (err) {
+          // AI 审核失败时回退人工审批，并明确提示。
+          this.emit('approval.fallback', {
+            callId: request.callId,
+            reason: 'review_error',
+            detail: `自动审批审核失败，已回退人工确认：${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      } else if (accessMode === 'auto') {
+        this.emit('approval.fallback', {
+          callId: request.callId,
+          reason: 'reviewer_missing',
+          detail: '未配置自动审批审核模型/Key，已回退人工确认',
+        });
+      }
+      const key = approvalKey(call);
+      const remembered = this.approvalRemember.get(key);
+      if (remembered !== undefined) return { approved: remembered };
+      this.setState('awaiting_approval');
+      this.emit('approval.request', {
+        callId: request.callId,
+        command: describeCall(call),
+        reason: request.reason,
+      });
+      let decision: { approved: boolean; remember?: boolean } = { approved: false };
+      try {
+        const response = await this.approval(request);
+        decision = typeof response === 'boolean' ? { approved: response } : response;
+      } catch {
+        decision = { approved: false };
+      }
+      if (decision.remember) this.approvalRemember.set(key, decision.approved);
+      if (decision.approved) this.setState('tool_running');
+      return decision;
+    };
+
+    // F-21 多代理编排：并发信号量、步数预算、子代理轨迹事件。
+    let activeSubagents = 0;
+    const subagentWaiters: Array<() => void> = [];
+    const acquireSubagentSlot = async (): Promise<void> => {
+      const limit = Math.max(1, this.subagentMaxConcurrent);
+      if (activeSubagents < limit) {
+        activeSubagents++;
+        return;
+      }
+      await new Promise<void>((resolve) => subagentWaiters.push(resolve));
+      activeSubagents++;
+    };
+    const releaseSubagentSlot = (): void => {
+      activeSubagents = Math.max(0, activeSubagents - 1);
+      const next = subagentWaiters.shift();
+      if (next) next();
+    };
+    const spawnSubagent = async (input: SpawnAgentInput): Promise<ToolResult> => {
+      const id = `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const profile = resolveSubagentProfile({
+        ...(input.kind ? { kind: input.kind } : {}),
+        ...(input.mode ? { mode: input.mode } : {}),
+      });
+      const budgetMax = Math.max(1, this.subagentMaxSteps);
+      const requested = input.maxSteps !== undefined ? Math.floor(input.maxSteps) : undefined;
+      const maxSteps =
+        requested !== undefined
+          ? Math.min(budgetMax, Math.max(1, requested))
+          : profile.mode === 'readonly'
+            ? Math.min(budgetMax, 4)
+            : budgetMax;
+      this.emit('subagent.start', {
+        id,
+        kind: profile.kind,
+        task: input.task.slice(0, 200),
+        maxSteps,
+      });
+      let steps = 0;
+      await acquireSubagentSlot();
+      try {
+        const result = await runSubagent(
           {
             registry: this.registry,
             sandbox: this.sandbox,
@@ -367,52 +596,86 @@ export class AgentRuntimeCore {
             policyMode: this.policyMode,
             ...(this.platform ? { platform: this.platform } : {}),
             skills,
-            approval: async (request) => {
-              const call: ToolCall = { callId: request.callId, tool: request.tool, input: request.input };
-              const accessMode = this.getAccessMode();
-              if (accessMode === 'full') return { approved: true };
-              if (accessMode === 'auto' && this.reviewApproval) {
-                try {
-                  const reviewed = await this.reviewApproval({
-                    callId: request.callId,
-                    tool: request.tool,
-                    input: request.input,
-                    reason: request.reason,
-                    command: describeCall(call),
-                  });
-                  if (reviewed === 'approve') return { approved: true };
-                  if (reviewed === 'deny') return { approved: false };
-                } catch {
-                  // AI 审核失败时回退人工审批。
-                }
-              }
-              const key = approvalKey(call);
-              const remembered = this.approvalRemember.get(key);
-              if (remembered !== undefined) return { approved: remembered };
-              this.setState('awaiting_approval');
-              this.emit('approval.request', {
-                callId: request.callId,
-                command: describeCall(call),
-                reason: request.reason,
+            approval: subagentApproval,
+            onStep: (step) => {
+              steps = Math.max(steps, step);
+            },
+            onTool: (info) => {
+              this.emit('subagent.tool', {
+                id,
+                tool: info.tool,
+                ok: info.ok,
+                summary: info.summary.slice(0, 200),
               });
-              let decision: { approved: boolean; remember?: boolean } = { approved: false };
-              try {
-                const response = await this.approval(request);
-                decision = typeof response === 'boolean' ? { approved: response } : response;
-              } catch {
-                decision = { approved: false };
-              }
-              if (decision.remember) this.approvalRemember.set(key, decision.approved);
-              if (decision.approved) this.setState('tool_running');
-              return decision;
             },
           },
-          input,
+          { ...input, mode: profile.mode, kind: profile.kind, maxSteps },
           controller.signal,
-        ),
+        );
+        let parsed: {
+          summary?: unknown;
+          findings?: unknown;
+          risks?: unknown;
+        } = {};
+        const textBlock = result.content.find((block) => block.type === 'text') as
+          | { type: 'text'; text?: string }
+          | undefined;
+        try {
+          parsed = JSON.parse(textBlock?.text ?? '{}') as typeof parsed;
+        } catch {
+          parsed = {};
+        }
+        const findings = Array.isArray(parsed.findings)
+          ? parsed.findings
+              .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object')
+              .map((item) => ({
+                file: String(item.file ?? ''),
+                ...(typeof item.line === 'number' ? { line: item.line } : {}),
+                note: String(item.note ?? ''),
+              }))
+          : [];
+        const risks = Array.isArray(parsed.risks) ? parsed.risks.map((item) => String(item)) : [];
+        const summary =
+          typeof parsed.summary === 'string' && parsed.summary.trim().length > 0
+            ? parsed.summary.trim()
+            : result.summary;
+        this.emit('subagent.finished', {
+          id,
+          kind: profile.kind,
+          ok: result.ok,
+          summary,
+          steps,
+          findings,
+          risks,
+        });
+        return result;
+      } catch (err) {
+        this.emit('subagent.finished', {
+          id,
+          kind: profile.kind,
+          ok: false,
+          summary: err instanceof Error ? err.message : String(err),
+          steps,
+          findings: [],
+          risks: [],
+        });
+        throw err;
+      } finally {
+        releaseSubagentSlot();
+      }
+    };
+
+    const toolCtx: ToolContext = {
+      workspace: this.sandbox.workspace,
+      sandbox: this.sandbox,
+      artifacts: this.artifacts,
+      patch: this.patch,
+      search: this.codeIndex,
+      spawnAgent: spawnSubagent,
       askUser: (input) => this.requestUserAnswer(input, controller.signal),
       listSkills: () => skillCatalog,
       loadSkill: async (name) => skills.get(name) ?? null,
+      webSearch: this.webSearchConfig,
       toolSearch: async (query) => {
         const results: ToolSearchEntry[] = [];
         for (const def of this.registry.searchDeferred(query)) {
@@ -509,6 +772,7 @@ export class AgentRuntimeCore {
 
         const calls: ToolCall[] = [];
         let assistantText = '';
+        let assistantReasoning = '';
         let stopReason: 'end_turn' | 'tool_use' | 'max_tokens' = 'end_turn';
         let stepUsage: Usage = { inputTokens: 0, outputTokens: 0 };
 
@@ -522,6 +786,7 @@ export class AgentRuntimeCore {
           })) {
             if (controller.signal.aborted) break;
             if (event.type === 'thinking') {
+              assistantReasoning += event.delta;
               this.emit('model.thinking', { delta: event.delta });
             } else if (event.type === 'text') {
               if (this.state !== 'streaming') this.setState('streaming');
@@ -538,22 +803,54 @@ export class AgentRuntimeCore {
           providerFailure = err;
         }
         if (providerFailure) {
-          const message = providerFailure instanceof Error ? providerFailure.message : String(providerFailure);
+          const info = classifyModelError(providerFailure);
+          if (info.kind === 'aborted' || controller.signal.aborted) {
+            outcome = 'aborted';
+            break;
+          }
+          // 工具参数格式错误：不判为模型离线，把错误反馈给模型让其修正后重试。
+          if (info.kind === 'tool_arguments' && toolArgRetries < 2) {
+            toolArgRetries++;
+            if (assistantText.length > 0 || assistantReasoning.length > 0) {
+              this.history.push({
+                role: 'assistant',
+                content: assistantText,
+                ...(assistantReasoning.length > 0 ? { reasoning: assistantReasoning } : {}),
+              });
+            }
+            this.history.push({
+              role: 'system',
+              content: `[工具调用错误] ${info.message}。请修正工具调用参数，重新输出合法的工具调用（arguments 必须是 JSON 对象）。`,
+            });
+            this.emit('error', { code: info.code, message: info.message, retryable: true });
+            this.persistCheckpoint('running', usage, openCalls);
+            continue;
+          }
+          const offlineKinds = new Set(['network', 'timeout', 'rate_limit', 'server', 'unknown']);
+          const offline = offlineKinds.has(info.kind);
           const status = this.provider.getStatus?.() ?? {
             provider: this.provider.name,
             degraded: true,
-            offline: true,
-            message: `模型服务不可用，已进入离线模式：${message}`,
+            offline,
+            message: info.message,
           };
           this.emitProviderStatus({
             provider: status.provider || this.provider.name,
             degraded: true,
-            offline: true,
-            message: status.offline ? status.message : `模型服务不可用，已进入离线模式：${message}`,
+            offline,
+            message: offline
+              ? `模型服务不可用，已进入离线模式：${info.message}`
+              : `模型调用失败（${info.kind}）：${info.message}`,
           });
-          this.emit('error', { code: 'MODEL_UNAVAILABLE', message, retryable: true });
+          this.emit('error', {
+            code: info.code,
+            message: info.message,
+            retryable: info.retryable,
+          });
           outcome = 'error';
-          finalText = `模型服务不可用，已进入离线模式：${message}`;
+          finalText = offline
+            ? `模型服务不可用，已进入离线模式：${info.message}`
+            : `模型调用失败（${info.kind}）：${info.message}`;
           break;
         }
         this.syncProviderStatus();
@@ -566,8 +863,12 @@ export class AgentRuntimeCore {
           break;
         }
 
-        if (assistantText.length > 0 || calls.length > 0) {
-          const assistantMsg: ModelMessage = { role: 'assistant', content: assistantText };
+        if (assistantText.length > 0 || calls.length > 0 || assistantReasoning.length > 0) {
+          const assistantMsg: ModelMessage = {
+            role: 'assistant',
+            content: assistantText,
+            ...(assistantReasoning.length > 0 ? { reasoning: assistantReasoning } : {}),
+          };
           if (calls.length > 0) assistantMsg.toolCalls = calls;
           this.history.push(assistantMsg);
         }
@@ -657,6 +958,70 @@ export class AgentRuntimeCore {
         }
         openCalls = [];
         this.persistCheckpoint('running', usage, openCalls);
+
+        // F-21 多子代理结果汇总与冲突检测（同一文件出现不同结论时标记冲突）。
+        const subagentCalls = calls.filter((call) => call.tool === 'spawn_agent');
+        if (subagentCalls.length >= 2) {
+          const perAgent: Array<{ summary: string; files: Map<string, Set<string>> }> = [];
+          for (const call of subagentCalls) {
+            const processed = results.get(call.callId);
+            if (!processed || !processed.result.ok) continue;
+            const textBlock = processed.result.content.find((block) => block.type === 'text') as
+              | { type: 'text'; text?: string }
+              | undefined;
+            let parsed: { summary?: unknown; findings?: unknown } = {};
+            try {
+              parsed = JSON.parse(textBlock?.text ?? '{}') as typeof parsed;
+            } catch {
+              parsed = {};
+            }
+            const files = new Map<string, Set<string>>();
+            if (Array.isArray(parsed.findings)) {
+              for (const item of parsed.findings) {
+                if (item === null || typeof item !== 'object') continue;
+                const file = String((item as { file?: unknown }).file ?? '');
+                const note = String((item as { note?: unknown }).note ?? '');
+                if (file.length === 0) continue;
+                const notes = files.get(file) ?? new Set<string>();
+                notes.add(note);
+                files.set(file, notes);
+              }
+            }
+            perAgent.push({
+              summary:
+                typeof parsed.summary === 'string' && parsed.summary.trim().length > 0
+                  ? parsed.summary.trim()
+                  : processed.result.summary,
+              files,
+            });
+          }
+          if (perAgent.length > 0) {
+            const allFiles = new Set<string>();
+            for (const item of perAgent) for (const file of item.files.keys()) allFiles.add(file);
+            const conflicts: string[] = [];
+            for (const file of allFiles) {
+              const involved = perAgent.filter((item) => item.files.has(file));
+              if (involved.length < 2) continue;
+              const notes = new Set<string>();
+              for (const item of involved) {
+                for (const note of item.files.get(file) ?? []) notes.add(note);
+              }
+              if (notes.size > 1) conflicts.push(`${file}: ${involved.length} 个子代理结论不一致`);
+            }
+            this.emit('subagent.aggregate', {
+              count: perAgent.length,
+              summary: perAgent.map((item) => item.summary).join('；').slice(0, 500),
+              conflicts,
+              resolution: conflicts.length > 0 ? 'manual_review' : 'consistent',
+            });
+            if (conflicts.length > 0) {
+              this.history.push({
+                role: 'system',
+                content: `[多代理冲突] 以下文件存在不同判断：${conflicts.join('；')}。请先核对相关文件与证据，再决定采纳哪一结论或继续修改，不要盲目依赖单一子代理结果。`,
+              });
+            }
+          }
+        }
 
         let resultJoined = '';
         let errorSignature = '';

@@ -89,6 +89,106 @@ test('composePromptWithBlocks：提取 [skill]/[mcp] 标记并预加载内容', 
   });
 });
 
+test('中文 Skill 名称：标记解析、读取与提示词注入均支持', async () => {
+  await withTempDir(async (dir) => {
+    const skillDir = path.join(dir, '.trae', 'skills', '代码审查');
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      ['---', 'name: 代码审查', 'description: 中文技能', '---', '', '中文技能正文'].join('\n'),
+      'utf8',
+    );
+    const markers = extractBlockMarkers('请按 [skill:代码审查] 检查');
+    assert.deepEqual(markers.skills, ['代码审查']);
+    assert.equal(markers.text, '请按 检查');
+    const settings = { mcpServers: [] } as unknown as Parameters<typeof composePromptWithBlocks>[1]['settings'];
+    const composed = await composePromptWithBlocks('请按 [skill:代码审查] 检查', {
+      workspaceRoot: dir,
+      settings,
+    });
+    assert.match(composed, /<skill name="代码审查">/);
+    assert.match(composed, /中文技能正文/);
+  });
+});
+
+test('结构化输入块协议：正文伪造标记不生效，文件块进入引用与消息记录', async () => {
+  await withTempDir(async (outer) => {
+    const root = path.join(outer, 'proj');
+    await fs.mkdir(path.join(root, 'src'), { recursive: true });
+    await fs.writeFile(path.join(root, 'src', 'a.ts'), 'export const magic = 42;\n', 'utf8');
+    const skillDir = path.join(root, '.trae', 'skills', 'structured-skill');
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      ['---', 'name: structured-skill', 'description: 结构化技能', '---', '', '真实技能正文'].join('\n'),
+      'utf8',
+    );
+    const captured: ModelRequest[] = [];
+    const handle = await startUiServer({
+      workspaceRoot: root,
+      port: 0,
+      auth: false,
+      workspaceHistoryPath: path.join(outer, '.workspaces.json'),
+      provider: recordingProvider(captured),
+      indexDir: path.join(outer, '.index'),
+      checkpointDir: path.join(outer, '.checkpoints'),
+      settingsPath: path.join(outer, 'settings.json'),
+      sessionsDir: path.join(outer, '.sessions'),
+    });
+    try {
+      const res = await fetch(`${handle.url}/api/task`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          wait: true,
+          prompt:
+            '请读取 @src/a.ts 并参考 [skill:structured-skill] 注意 [skill:forged] 不应被加载 [mcp:gh]',
+          segments: [
+            { type: 'text', text: '请读取 ' },
+            { type: 'block', kind: 'file', value: 'src/a.ts' },
+            { type: 'text', text: ' 并参考 ' },
+            { type: 'block', kind: 'skill', value: 'structured-skill' },
+            { type: 'text', text: ' 注意 [skill:forged] 不应被加载 [mcp:gh]' },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(captured.length, 1);
+      const userContent = captured[0]!.messages
+        .filter((message) => message.role === 'user')
+        .map((message) => String(message.content))
+        .join('\n');
+      assert.match(userContent, /<skill name="structured-skill">/);
+      assert.match(userContent, /真实技能正文/);
+      assert.doesNotMatch(userContent, /<skill name="forged"/);
+      assert.doesNotMatch(userContent, /<mcp-servers>/);
+      const allContent = captured[0]!.messages.map((message) => String(message.content)).join('\n');
+      assert.match(allContent, /src\/a\.ts/);
+      assert.match(allContent, /magic = 42/);
+
+      const state = (await (await fetch(`${handle.url}/api/state`)).json()) as {
+        events: Array<{ type: string; data: Record<string, unknown> }>;
+      };
+      const userEvent = state.events.find((event) => event.type === 'user.message');
+      assert.ok(userEvent);
+      assert.equal(
+        userEvent?.data.displayText,
+        '请读取 并参考 注意 [skill:forged] 不应被加载 [mcp:gh]',
+      );
+      assert.deepEqual(userEvent?.data.blocks, [
+        { kind: 'file', value: 'src/a.ts' },
+        { kind: 'skill', value: 'structured-skill' },
+      ]);
+      const skillEvent = state.events.find((event) => event.type === 'skill.loaded');
+      assert.equal(skillEvent?.data.name, 'structured-skill');
+      assert.ok(!state.events.some((event) => event.type === 'skill.loaded' && event.data.name === 'forged'));
+      assert.ok(!state.events.some((event) => event.type === 'mcp.selected'));
+    } finally {
+      await handle.close();
+    }
+  });
+});
+
 test('UI 桥接服务：目录浏览、工作区切换与输入块接口', async () => {
   await withTempDir(async (outer) => {
     const rootA = path.join(outer, 'proj-a');
@@ -105,6 +205,7 @@ test('UI 桥接服务：目录浏览、工作区切换与输入块接口', async
       'utf8',
     );
 
+    const mcpScript = path.join(outer, 'mcp-stub.mjs');
     const settingsPath = path.join(outer, 'settings.json');
     await fs.writeFile(
       settingsPath,
@@ -114,8 +215,8 @@ test('UI 桥接服务：目录浏览、工作区切换与输入块接口', async
           {
             name: 'gh',
             transport: 'stdio',
-            command: 'npx',
-            args: ['@modelcontextprotocol/server-github'],
+            command: process.execPath,
+            args: [mcpScript, '@modelcontextprotocol/server-github'],
             env: { TOKEN: 'secret-token' },
           },
         ],
@@ -124,6 +225,35 @@ test('UI 桥接服务：目录浏览、工作区切换与输入块接口', async
     );
 
     const captured: ModelRequest[] = [];
+    await fs.writeFile(
+      mcpScript,
+      [
+        "let buf = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (chunk) => {",
+        '  buf += chunk;',
+        '  let idx;',
+        "  while ((idx = buf.indexOf('\\n')) >= 0) {",
+        '    const line = buf.slice(0, idx).trim();',
+        '    buf = buf.slice(idx + 1);',
+        '    if (!line) continue;',
+        '    let msg;',
+        '    try { msg = JSON.parse(line); } catch { continue; }',
+        '    if (msg.id === undefined) continue;',
+        "    if (msg.method === 'initialize') {",
+        "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'stub', version: '1' } } }) + '\\n');",
+        "    } else if (msg.method === 'tools/list') {",
+        "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'ping', description: 'ping tool', inputSchema: { type: 'object', properties: {} } }] } }) + '\\n');",
+        "    } else if (msg.method === 'tools/call') {",
+        "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'pong' }] } }) + '\\n');",
+        '    } else {',
+        "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');",
+        '    }',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
     const previousRoots = process.env.LOOM_FS_ROOTS;
     process.env.LOOM_FS_ROOTS = outer;
     const handle = await startUiServer({
@@ -222,7 +352,7 @@ test('UI 桥接服务：目录浏览、工作区切换与输入块接口', async
       const taskRes = await fetch(`${handle.url}/api/task`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt: '请说明 [skill:demo-skill] 和 [mcp:gh] 的用途' }),
+        body: JSON.stringify({ wait: true, prompt: '请说明 [skill:demo-skill] 和 [mcp:gh] 的用途' }),
       });
       assert.equal(taskRes.status, 200);
       assert.equal(captured.length, 1);
@@ -252,6 +382,7 @@ test('UI 桥接服务：目录浏览、工作区切换与输入块接口', async
       assert.equal(mcpEvent?.data.name, 'gh');
       assert.equal(mcpEvent?.data.ok, true);
       assert.equal(mcpEvent?.data.transport, 'stdio');
+      assert.equal(mcpEvent?.data.tools, 1);
     } finally {
       if (previousRoots === undefined) delete process.env.LOOM_FS_ROOTS;
       else process.env.LOOM_FS_ROOTS = previousRoots;

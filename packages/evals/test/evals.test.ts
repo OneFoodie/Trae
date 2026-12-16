@@ -1,10 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { MockModelProvider } from '@loom/gateway';
+import { AgentRuntime } from '@loom/runtime';
 import {
   compareSuites,
+  evaluateTraceReplay,
   formatComparison,
   formatSuiteResult,
+  replayTraceFile,
   runCase,
   runSuite,
   type EvalCase,
@@ -105,5 +111,60 @@ test('样例评测集 evals/cases/basic-suite.json 全部通过', async () => {
   const categories = new Set(result.cases.map((item) => item.category));
   for (const category of ['bugfix', 'feature', 'refactor', 'negative']) {
     assert.ok(categories.has(category as (typeof result.cases)[number]['category']));
+  }
+});
+
+test('F-22 故障注入评测集 evals/cases/fault-suite.json 全部通过', async () => {
+  const file = new URL('../../../evals/cases/fault-suite.json', import.meta.url);
+  const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as {
+    name: string;
+    cases: EvalCase[];
+  };
+  const result = await runSuite(parsed.name, parsed.cases);
+  assert.equal(result.summary.total, 2);
+  assert.equal(result.summary.passed, 2);
+  assert.equal(result.summary.passRate, 1);
+});
+
+test('F-22 会话 trace 回放评测：校验序号/工具配对/回合收敛并识别故障', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'loom-trace-replay-'));
+  try {
+    await fs.writeFile(path.join(root, 'a.txt'), 'hello\n', 'utf8');
+    const provider = new MockModelProvider([
+      {
+        toolCalls: [
+          { callId: 'c1', tool: 'read_file', input: { path: 'a.txt' } },
+          { callId: 'c2', tool: 'read_file', input: { path: 'missing.txt' } },
+        ],
+      },
+      { text: '完成', stopReason: 'end_turn' },
+    ]);
+    const runtime = new AgentRuntime({ workspaceRoot: root, provider, maxSteps: 3 });
+    const result = await runtime.runTask('读取文件');
+    assert.equal(result.outcome, 'completed');
+    const events = runtime.events;
+    const replay = evaluateTraceReplay(events);
+    assert.equal(replay.passed, true);
+    assert.equal(replay.turns, 1);
+    assert.equal(replay.toolCalls, 2);
+    assert.ok(replay.toolFailures >= 1);
+    assert.ok(
+      replay.errorCodes.some((code) => code.startsWith('TOOL_')),
+      `失败的工具结果应携带结构化错误码，实际: ${replay.errorCodes.join(',')}`,
+    );
+
+    const traceFile = path.join(root, 'trace.jsonl');
+    await fs.writeFile(traceFile, events.map((event) => JSON.stringify(event)).join('\n'), 'utf8');
+    const fromFile = await replayTraceFile(traceFile);
+    assert.equal(fromFile.passed, true);
+    assert.equal(fromFile.turns, 1);
+    assert.equal(fromFile.toolCalls, 2);
+
+    // 故障注入：重复序号的损坏 trace 应被回放评测检出。
+    const duplicated = evaluateTraceReplay([...events, ...events.slice(0, 1)]);
+    assert.equal(duplicated.passed, false);
+    assert.ok(duplicated.checks.some((check) => check.name === 'seqMonotonic' && !check.passed));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
   }
 });

@@ -182,7 +182,7 @@ test('智能体：所有智能体具备完整工具；默认开发模式不追�
         const res = await fetch(`${handle.url}/api/task`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ prompt, ...(agentId ? { agentId } : {}) }),
+          body: JSON.stringify({ wait: true, prompt, ...(agentId ? { agentId } : {}) }),
         });
         assert.equal(res.status, 200);
       };

@@ -63,9 +63,18 @@ export function extractAuthToken(req: IncomingMessage, url?: URL): string | unde
   return undefined;
 }
 
-export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = 8 * 1024 * 1024,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw new Error('请求体过大');
+    chunks.push(buf);
+  }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (raw.length === 0) return {};
   const parsed: unknown = JSON.parse(raw);

@@ -17,6 +17,11 @@ export async function handleSettingsRoutes(
     sendJson(res, 200, await ctx.settingsService.getPublicSettings());
     return true;
   }
+  if (req.method === 'GET' && pathname === '/api/model-capabilities') {
+    const model = url.searchParams.get('model') ?? undefined;
+    sendJson(res, 200, ctx.getModelCapabilities(model));
+    return true;
+  }
   if (req.method === 'POST' && pathname === '/api/settings') {
     const body = await parseJsonBody(req, res);
     if (!body) return true;

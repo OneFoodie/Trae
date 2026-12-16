@@ -118,7 +118,7 @@ export class TerminalManager {
   private readonly cwd: string;
   private readonly platform: NodeJS.Platform;
   private readonly env: NodeJS.ProcessEnv;
-  private readonly shell: ShellSpec | undefined;
+  private shell: ShellSpec | undefined;
   private readonly loader: () => PtySpawner;
   private session: Session | null = null;
   private seq = 0;
@@ -129,6 +129,11 @@ export class TerminalManager {
     this.env = options.env ?? process.env;
     this.shell = options.shell;
     this.loader = options.loadPty ?? defaultLoadPty;
+  }
+
+  /** 热更新终端 shell：对后续新会话生效（已有会话保持原 shell，避免中断用户操作）。 */
+  setShell(shell: ShellSpec | undefined): void {
+    this.shell = shell;
   }
 
   start(options: { cols?: unknown; rows?: unknown } = {}): TerminalInfo {

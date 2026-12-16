@@ -66,6 +66,7 @@ export interface StateResponse {
   todo: TodoItem[];
   busy: boolean;
   canResume: boolean;
+  vision?: boolean;
   events: LoomEvent[];
 }
 
@@ -106,6 +107,7 @@ export interface SessionSummary {
   createdAt: number;
   updatedAt: number;
   workspaceRoot: string;
+  busy?: boolean;
 }
 
 export interface SessionsResponse {

@@ -1,16 +1,20 @@
-import type {
-  ModelCapabilities,
-  ModelMessage,
-  ModelProvider,
-  ModelRequest,
-  ModelStreamEvent,
-  ToolCall,
-  Usage,
+import {
+  classifyModelError,
+  ModelRequestError,
+  modelErrorKindForStatus,
+  type ModelCapabilities,
+  type ModelMessage,
+  type ModelProvider,
+  type ModelRequest,
+  type ModelStreamEvent,
+  type ToolCall,
+  type Usage,
 } from '@loom/protocol';
 import { resolveModelCapabilities } from '../domain/capabilities.ts';
 import { assertEgressAllowed, parseEgressAllowlist } from '../domain/egress.ts';
 import { tryParseJsonWithRepair } from '../domain/json-repair.ts';
 import { Redactor, redactMessages } from '../domain/redaction.ts';
+import { fetchWithRetry } from './fetch.ts';
 
 export interface AnthropicProviderConfig {
   apiKey: string;
@@ -67,7 +71,16 @@ function toAnthropicPayload(messages: ModelMessage[]): {
       continue;
     }
     if (message.role === 'user') {
-      pushBlocks('user', [{ type: 'text', text: message.content }]);
+      const blocks: unknown[] = [];
+      if (message.content.trim().length > 0) blocks.push({ type: 'text', text: message.content });
+      for (const image of message.images ?? []) {
+        blocks.push({
+          type: 'image',
+          source: { type: 'base64', media_type: image.mimeType, data: image.dataBase64 },
+        });
+      }
+      if (blocks.length === 0) blocks.push({ type: 'text', text: '' });
+      pushBlocks('user', blocks);
       continue;
     }
     if (message.role === 'assistant') {
@@ -155,22 +168,42 @@ export class AnthropicProvider implements ModelProvider {
     }
     const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
     const signal = req.signal ? AbortSignal.any([req.signal, timeoutSignal]) : timeoutSignal;
-    const response = await this.fetchImpl(`${this.baseUrl}/messages`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': this.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!response.ok || !response.body) {
-      if (response.body) await response.body.cancel().catch(() => undefined);
+    let response: Response;
+    try {
+      response = await fetchWithRetry(this.fetchImpl, `${this.baseUrl}/messages`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': this.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof ModelRequestError) throw err;
+      const info = classifyModelError(err);
+      throw new ModelRequestError(info.message, {
+        kind: info.kind,
+        retryable: info.retryable,
+        ...(info.status !== undefined ? { status: info.status } : {}),
+      });
+    }
+    if (!response.ok) {
       const requestId = response.headers.get('x-request-id');
       const suffix = requestId ? ` (request-id: ${requestId})` : '';
       const statusText = response.statusText ? ` ${response.statusText}` : '';
-      throw new Error(`模型请求失败: HTTP ${response.status}${statusText}${suffix}`);
+      const bodyText = await response.text().catch(() => '');
+      const kind = /content[ -]?policy|safety|敏感内容|内容安全/i.test(bodyText)
+        ? 'content_policy'
+        : modelErrorKindForStatus(response.status);
+      throw new ModelRequestError(`模型请求失败: HTTP ${response.status}${statusText}${suffix}`, {
+        kind,
+        status: response.status,
+      });
+    }
+    if (!response.body) {
+      throw new ModelRequestError('模型响应缺少响应体', { kind: 'server' });
     }
 
     const reader = response.body.getReader();

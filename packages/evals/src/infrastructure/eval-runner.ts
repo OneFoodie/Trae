@@ -14,7 +14,9 @@ import type {
   EvalSuiteSummary,
   RunCaseOptions,
   RunSuiteOptions,
+  TraceReplayResult,
 } from '../domain/eval.ts';
+import { evaluateTraceReplay } from '../domain/eval.ts';
 
 function normalize(text: string): string {
   return text.replace(/\r\n/g, '\n');
@@ -143,6 +145,27 @@ export async function runCase(caseDef: EvalCase, opts: RunCaseOptions = {}): Pro
   } finally {
     if (!opts.keepWorkspace) await fs.rm(root, { recursive: true, force: true });
   }
+}
+
+/** F-22 从会话事件 JSONL 文件回放并评测（用于故障注入与回归分析）。 */
+export async function replayTraceFile(filePath: string): Promise<TraceReplayResult> {
+  let raw = '';
+  try {
+    raw = await fs.readFile(filePath, 'utf8');
+  } catch {
+    raw = '';
+  }
+  const events = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    try {
+      events.push(JSON.parse(trimmed));
+    } catch {
+      // 跳过损坏行。
+    }
+  }
+  return evaluateTraceReplay(events);
 }
 
 export async function runSuite(

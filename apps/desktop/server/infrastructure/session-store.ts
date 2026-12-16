@@ -117,6 +117,17 @@ export class SessionStore {
     await writeAtomic(this.metaPath(meta.id), `${JSON.stringify(normalized, null, 2)}\n`);
   }
 
+  /** 原子重写某会话的事件流（用于编辑重发/重新生成/分支等截断场景）。 */
+  async rewriteEvents(id: string, events: readonly AnyLoomEvent[]): Promise<void> {
+    if (!isValidSessionId(id)) throw new Error('非法会话 ID');
+    const eventsPath = this.eventsPathFor(id);
+    const content = events.map((event) => JSON.stringify(event)).join('\n');
+    await writeAtomic(eventsPath, content.length > 0 ? `${content}\n` : '');
+    await fs.unlink(`${eventsPath}.1`).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== 'ENOENT') throw err;
+    });
+  }
+
   /** 读取会话事件流（含轮转段），跳过损坏行并按 seq 排序。 */
   async readEvents(id: string): Promise<AnyLoomEvent[]> {
     if (!isValidSessionId(id)) return [];

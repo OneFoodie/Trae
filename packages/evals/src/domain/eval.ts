@@ -1,5 +1,5 @@
 import type { MockTurn } from '@loom/gateway';
-import type { ModelProvider } from '@loom/protocol';
+import type { AnyLoomEvent, ModelProvider } from '@loom/protocol';
 
 export type EvalCategory = 'bugfix' | 'feature' | 'refactor' | 'negative';
 
@@ -68,6 +68,100 @@ export interface RunCaseOptions {
   keepWorkspace?: boolean;
   /** Prompt 契约版本（用于 Prompt 回归/灰度对比）。 */
   promptVersion?: string;
+}
+
+/** F-22 会话 trace 回放评测结果。 */
+export interface TraceReplayResult {
+  totalEvents: number;
+  turns: number;
+  toolCalls: number;
+  toolFailures: number;
+  approvals: number;
+  questions: number;
+  compactions: number;
+  errorCodes: string[];
+  checks: EvalCheck[];
+  passed: boolean;
+}
+
+/**
+ * 对会话事件流（trace）做回放评测：校验序号单调、工具调用与结果配对、
+ * 每个用户回合都收敛到 turn.finished，并统计工具失败/审批/压缩等故障信号。
+ */
+export function evaluateTraceReplay(events: readonly AnyLoomEvent[]): TraceReplayResult {
+  const checks: EvalCheck[] = [];
+  let monotonic = true;
+  let previousSeq = -Infinity;
+  for (const event of events) {
+    if (typeof event.seq !== 'number' || event.seq <= previousSeq) monotonic = false;
+    if (typeof event.seq === 'number') previousSeq = event.seq;
+  }
+  checks.push({
+    name: 'seqMonotonic',
+    passed: monotonic,
+    detail: monotonic ? '事件序号严格递增' : '存在重复或乱序事件序号',
+  });
+
+  const callIds = new Set<string>();
+  const resultIds = new Set<string>();
+  let toolFailures = 0;
+  const errorCodes = new Set<string>();
+  let turns = 0;
+  let pendingTurn = false;
+  let turnClosureOk = true;
+  for (const event of events) {
+    const data = event.data as Record<string, unknown>;
+    if (event.type === 'user.message') {
+      if (pendingTurn) turnClosureOk = false;
+      pendingTurn = true;
+    } else if (event.type === 'turn.finished') {
+      turns++;
+      pendingTurn = false;
+    } else if (event.type === 'tool.call') {
+      callIds.add(String(data.callId ?? ''));
+    } else if (event.type === 'tool.result') {
+      const callId = String(data.callId ?? '');
+      resultIds.add(callId);
+      if (data.ok === false) {
+        toolFailures++;
+        const error = data.error as { code?: unknown } | undefined;
+        if (typeof error?.code === 'string') errorCodes.add(error.code);
+      }
+    } else if (event.type === 'error') {
+      if (typeof data.code === 'string') errorCodes.add(data.code);
+    }
+  }
+  if (pendingTurn) turnClosureOk = false;
+  const orphanCalls = [...callIds].filter((id) => !resultIds.has(id));
+  checks.push({
+    name: 'toolResultPairing',
+    passed: orphanCalls.length === 0,
+    detail: orphanCalls.length === 0 ? '所有工具调用均有结果' : `缺少结果的调用: ${orphanCalls.join(', ')}`,
+  });
+  checks.push({
+    name: 'turnClosure',
+    passed: turnClosureOk,
+    detail: turnClosureOk ? '每个用户回合均已收敛' : '存在未收敛到 turn.finished 的回合',
+  });
+
+  const approvals = events.filter((event) => event.type === 'approval.request').length;
+  const questions = events.filter((event) => event.type === 'question.request').length;
+  const compactions = events.filter(
+    (event) => event.type === 'budget.update' && (event.data as { compacted?: boolean }).compacted === true,
+  ).length;
+
+  return {
+    totalEvents: events.length,
+    turns,
+    toolCalls: callIds.size,
+    toolFailures,
+    approvals,
+    questions,
+    compactions,
+    errorCodes: [...errorCodes],
+    checks,
+    passed: checks.every((check) => check.passed),
+  };
 }
 
 export interface RunSuiteOptions extends RunCaseOptions {

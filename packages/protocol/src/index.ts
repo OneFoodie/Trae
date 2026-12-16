@@ -52,6 +52,14 @@ export interface FileEditSummary {
   hunks: DiffHunk[];
 }
 
+/** 工具统一结构化错误（F-11）：模型与界面据此判断是否重试及如何恢复。 */
+export interface ToolErrorInfo {
+  code: string;
+  retryable: boolean;
+  suggested_action?: string;
+  context?: Record<string, unknown>;
+}
+
 export interface ToolResult {
   ok: boolean;
   summary: string;
@@ -59,6 +67,7 @@ export interface ToolResult {
   artifacts?: ArtifactRef[];
   changes?: FileEditSummary[];
   retryable?: boolean;
+  error?: ToolErrorInfo;
   metrics: { ms: number; bytes: number; truncated: boolean };
 }
 
@@ -87,11 +96,17 @@ export interface EventMap {
     text: string;
     /** 去掉块标记后的纯文本（供界面渲染，text 保留原始输入不丢失）。 */
     displayText?: string;
-    /** 用户消息内嵌的技能 / MCP 块，供消息列表还原块展示。 */
-    blocks?: Array<{ kind: 'skill' | 'mcp'; value: string }>;
+    /** 用户消息内嵌的文件 / 技能 / MCP / 图片块，供消息列表还原块展示。 */
+    blocks?: Array<{
+      kind: 'file' | 'skill' | 'mcp' | 'image' | 'attachment';
+      value: string;
+      label?: string;
+    }>;
     /** 发送时选择的智能体标识与名称。 */
     agentId?: string;
     agentName?: string;
+    /** 本条消息使用的模型名（F-20 按智能体/角色路由与费用统计）。 */
+    model?: string;
   };
   'skill.loaded': {
     name: string;
@@ -104,13 +119,20 @@ export interface EventMap {
     name: string;
     transport?: string;
     ok: boolean;
+    tools?: number;
     error?: string;
   };
   'session.state': { state: SessionState; todo: TodoItem[]; budget: BudgetSnapshot };
   'model.thinking': { delta: string };
   'model.delta': { text: string };
   'tool.call': { callId: string; tool: string; input: Record<string, unknown>; risk: PolicyDecision };
-  'tool.result': { callId: string; ok: boolean; summary: string; artifacts?: ArtifactRef[] };
+  'tool.result': {
+    callId: string;
+    ok: boolean;
+    summary: string;
+    artifacts?: ArtifactRef[];
+    error?: ToolErrorInfo;
+  };
   'edit.proposed': {
     callId: string;
     file: string;
@@ -134,6 +156,27 @@ export interface EventMap {
     files: string[];
   };
   'approval.request': { callId: string; command: string; reason: string };
+  /** 自动审批不可用或失败，已回退人工确认（F-16）。 */
+  'approval.fallback': { callId?: string; reason: string; detail: string };
+  /** F-21 子代理轨迹事件：开始、工具调用、结束与结果汇总/冲突。 */
+  'subagent.start': { id: string; kind: string; task: string; maxSteps: number };
+  'subagent.tool': { id: string; tool: string; ok: boolean; summary: string };
+  'subagent.finished': {
+    id: string;
+    kind: string;
+    ok: boolean;
+    summary: string;
+    steps: number;
+    findings: Array<{ file: string; line?: number; note: string }>;
+    risks: string[];
+  };
+  'subagent.aggregate': {
+    count: number;
+    summary: string;
+    conflicts: string[];
+    /** 冲突处理结论：一致或需人工/主代理核对。 */
+    resolution?: 'consistent' | 'manual_review';
+  };
   'question.request': { callId: string; question: string; options: string[] };
   'task.replan': { reason: string; detail: string };
   'budget.update': {
@@ -146,6 +189,9 @@ export interface EventMap {
     usage: Usage;
     durationMs: number;
     outcome: 'completed' | 'max_steps' | 'aborted' | 'error' | 'stalled';
+  };
+  'context.notice': {
+    items: Array<{ kind: 'truncated' | 'missing'; label: string; detail: string }>;
   };
   'error': { code: string; message: string; retryable: boolean };
 }
@@ -170,12 +216,21 @@ export interface ModelToolSpec {
   parameters: Record<string, unknown>;
 }
 
+/** 多模态图片输入：base64 编码的图片与 MIME 类型。 */
+export interface ModelImagePart {
+  mimeType: string;
+  dataBase64: string;
+}
+
 export interface ModelMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  images?: ModelImagePart[];
   toolCalls?: ToolCall[];
   toolCallId?: string;
   name?: string;
+  /** 助手历史推理内容（reasoning_content），供推理模型多轮工具调用回传（A-15）。 */
+  reasoning?: string;
 }
 
 export interface ModelRequest {
@@ -216,6 +271,136 @@ export interface ModelProvider {
   /** 路由/降级/离线状态（设计 6.8），存在时由运行时同步到 UI 横幅。 */
   getStatus?(): ProviderStatus;
   infer(req: ModelRequest): AsyncIterable<ModelStreamEvent>;
+}
+
+/** 模型调用错误分类（F-08）：区分网络/超时/限流/服务端/鉴权/参数/内容策略/工具参数/中止。 */
+export type ModelErrorKind =
+  | 'network'
+  | 'timeout'
+  | 'rate_limit'
+  | 'server'
+  | 'auth'
+  | 'bad_request'
+  | 'content_policy'
+  | 'tool_arguments'
+  | 'aborted'
+  | 'unknown';
+
+export interface ModelErrorInfo {
+  kind: ModelErrorKind;
+  code: string;
+  retryable: boolean;
+  message: string;
+  status?: number;
+}
+
+const MODEL_ERROR_META: Record<ModelErrorKind, { code: string; retryable: boolean }> = {
+  network: { code: 'MODEL_NETWORK_ERROR', retryable: true },
+  timeout: { code: 'MODEL_TIMEOUT', retryable: true },
+  rate_limit: { code: 'MODEL_RATE_LIMITED', retryable: true },
+  server: { code: 'MODEL_SERVER_ERROR', retryable: true },
+  auth: { code: 'MODEL_AUTH_ERROR', retryable: false },
+  bad_request: { code: 'MODEL_BAD_REQUEST', retryable: false },
+  content_policy: { code: 'MODEL_CONTENT_POLICY', retryable: false },
+  tool_arguments: { code: 'TOOL_ARGUMENTS_INVALID', retryable: false },
+  aborted: { code: 'MODEL_ABORTED', retryable: false },
+  // 未分类错误保持与既有行为兼容：按可重试的模型不可用处理。
+  unknown: { code: 'MODEL_UNAVAILABLE', retryable: true },
+};
+
+export function modelErrorCode(kind: ModelErrorKind): string {
+  return MODEL_ERROR_META[kind].code;
+}
+
+export function modelErrorKindForStatus(status: number): ModelErrorKind {
+  if (status === 401 || status === 403) return 'auth';
+  if (status === 429) return 'rate_limit';
+  if (status === 408 || status === 425) return 'timeout';
+  if (status >= 500) return 'server';
+  if ([400, 404, 409, 413, 422].includes(status)) return 'bad_request';
+  return 'unknown';
+}
+
+/** 带分类信息的模型调用错误，由网关 Provider 抛出，运行时据此决定重试/回退/离线。 */
+export class ModelRequestError extends Error {
+  readonly kind: ModelErrorKind;
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly status?: number;
+
+  constructor(
+    message: string,
+    options: { kind: ModelErrorKind; retryable?: boolean; status?: number; code?: string },
+  ) {
+    super(message);
+    this.name = 'ModelRequestError';
+    this.kind = options.kind;
+    const meta = MODEL_ERROR_META[options.kind];
+    this.code = options.code ?? meta.code;
+    this.retryable = options.retryable ?? meta.retryable;
+    if (options.status !== undefined) this.status = options.status;
+  }
+}
+
+/** 将任意异常归一为可分类的模型错误信息（用于运行时错误卡片与降级策略）。 */
+export function classifyModelError(error: unknown): ModelErrorInfo {
+  if (error instanceof ModelRequestError) {
+    return {
+      kind: error.kind,
+      code: error.code,
+      retryable: error.retryable,
+      message: error.message,
+      ...(error.status !== undefined ? { status: error.status } : {}),
+    };
+  }
+  const record = (error ?? null) as { name?: unknown; code?: unknown; status?: unknown } | null;
+  const message = error instanceof Error ? error.message : String(error);
+  const name = typeof record?.name === 'string' ? record.name : '';
+  const rawCode = typeof record?.code === 'string' ? record.code : '';
+  if (
+    name === 'AbortError' ||
+    rawCode === 'ABORT_ERR' ||
+    /请求已中止|aborted|abort/i.test(message)
+  ) {
+    const meta = MODEL_ERROR_META.aborted;
+    return { kind: 'aborted', code: meta.code, retryable: meta.retryable, message };
+  }
+  const status =
+    typeof record?.status === 'number'
+      ? record.status
+      : (() => {
+          const match = /HTTP (\d{3})/.exec(message);
+          return match ? Number(match[1]) : undefined;
+        })();
+  if (status !== undefined) {
+    const kind = modelErrorKindForStatus(status);
+    const meta = MODEL_ERROR_META[kind];
+    return {
+      kind,
+      code: meta.code,
+      retryable: meta.retryable,
+      message,
+      status,
+    };
+  }
+  if (/参数不是合法\s*JSON|非法 JSON 对象|tool.*arguments/i.test(message)) {
+    const meta = MODEL_ERROR_META.tool_arguments;
+    return { kind: 'tool_arguments', code: meta.code, retryable: meta.retryable, message };
+  }
+  if (/超时|timeout|ETIMEDOUT/i.test(message)) {
+    const meta = MODEL_ERROR_META.timeout;
+    return { kind: 'timeout', code: meta.code, retryable: meta.retryable, message };
+  }
+  if (/fetch failed|网络请求失败|ECONN|ENOTFOUND|socket|UND_ERR/i.test(message)) {
+    const meta = MODEL_ERROR_META.network;
+    return { kind: 'network', code: meta.code, retryable: meta.retryable, message };
+  }
+  if (/content[ -]?policy|safety|内容安全|审核|敏感内容/i.test(message)) {
+    const meta = MODEL_ERROR_META.content_policy;
+    return { kind: 'content_policy', code: meta.code, retryable: meta.retryable, message };
+  }
+  const meta = MODEL_ERROR_META.unknown;
+  return { kind: 'unknown', code: meta.code, retryable: meta.retryable, message };
 }
 
 export * from './sensitive-path.ts';

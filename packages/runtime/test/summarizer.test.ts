@@ -73,3 +73,45 @@ test('createStructuredSummarizer 在调用失败或输出非法时返回 null �
   assert.equal(await invalid([{ role: 'user', content: 'x' }], undefined), null);
   assert.equal(errors.length, 2);
 });
+
+test('F-13 结构化摘要模板固定包含目标/已完成/文件/命令/失败/待验证/下一步并合并', async () => {
+  let systemPrompt = '';
+  const client: SummaryCompletionClient = {
+    async complete(req) {
+      systemPrompt = req.messages[0]?.content ?? '';
+      return {
+        text: JSON.stringify({
+          goal: '实现 F-13',
+          done: ['升级摘要模板'],
+          files: { 'summary.ts': 'h1' },
+          commands: ['npm test → 通过'],
+          failures: ['首次类型错误'],
+          open: ['补充回归测试'],
+          nextSteps: ['运行完整测试'],
+          facts: ['保持旧字段兼容'],
+          avoid: ['不要丢弃失败原因'],
+        }),
+      };
+    },
+  };
+  const summarizer = createStructuredSummarizer(client);
+  const result = await summarizer([{ role: 'user', content: '实现 F-13' }], undefined);
+  assert.ok(result);
+  const prompt = systemPrompt;
+  for (const keyword of ['goal', 'done', 'files', 'commands', 'failures', 'open', 'nextSteps', '避免']) {
+    assert.match(prompt, new RegExp(keyword));
+  }
+  assert.deepEqual(result.commands, ['npm test → 通过']);
+  assert.deepEqual(result.failures, ['首次类型错误']);
+  assert.deepEqual(result.nextSteps, ['运行完整测试']);
+
+  const merged = await summarizer([{ role: 'user', content: '继续' }], {
+    ...result,
+    commands: ['npm test → 通过', 'npm run build → 通过'],
+    nextSteps: ['提交评审'],
+  });
+  assert.ok(merged);
+  assert.deepEqual(merged.commands, ['npm test → 通过', 'npm run build → 通过']);
+  assert.deepEqual(merged.nextSteps, ['提交评审', '运行完整测试']);
+  assert.ok(merged.facts?.includes('保持旧字段兼容'));
+});

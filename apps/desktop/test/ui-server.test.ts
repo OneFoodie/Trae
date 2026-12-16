@@ -53,7 +53,7 @@ test('UI 桥接服务：ask_user 提问事件经 /api/question 回答后继续�
     const taskPromise = fetch(`${handle.url}/api/task`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: '部署服务' }),
+      body: JSON.stringify({ wait: true, prompt: '部署服务' }),
     });
     let answered = false;
     for (let attempt = 0; attempt < 60; attempt++) {
@@ -122,7 +122,7 @@ test('@ 引用解析与注入：文件引用进入 S6 上下文，敏感文件�
     const res = await fetch(`${handle.url}/api/task`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: '解释 @src/auth.ts 以及 @.env' }),
+      body: JSON.stringify({ wait: true, prompt: '解释 @src/auth.ts 以及 @.env' }),
     });
     assert.equal(res.status, 200);
     const req = captured[0]!;
@@ -244,7 +244,7 @@ test('UI 桥接服务：state/search/task/file/undo 接口与向量搜索配置'
     const taskRes = await fetch(`${handle.url}/api/task`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: '解释 @src/auth.ts 中的 verifyPassword' }),
+      body: JSON.stringify({ wait: true, prompt: '解释 @src/auth.ts 中的 verifyPassword' }),
     });
     assert.equal(taskRes.status, 200);
     const task = (await taskRes.json()) as { outcome: string; text: string };
@@ -847,7 +847,7 @@ test('UI 桥接服务：治理中心接口返回沙箱、策略拒绝与审计�
     const task = await fetch(`${handle.url}/api/task`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: '读取 .env' }),
+      body: JSON.stringify({ wait: true, prompt: '读取 .env' }),
     });
     assert.equal(task.status, 200);
     const govRes = await fetch(`${handle.url}/api/governance`);
@@ -990,7 +990,7 @@ test('UI 桥接服务：多会话历史新建、切换、重命名、删除与�
     );
 
     const prompt1 = '分析 @src/auth.ts 的 verifyPassword';
-    const task1 = await postJson<{ outcome: string }>('/api/task', { prompt: prompt1 });
+    const task1 = await postJson<{ outcome: string }>('/api/task', { prompt: prompt1, wait: true });
     assert.equal(task1.status, 200);
     assert.equal(task1.body.outcome, 'completed');
     const stateAfterTask1 = await getState();
@@ -1022,7 +1022,7 @@ test('UI 桥接服务：多会话历史新建、切换、重命名、删除与�
     assert.equal(list2.sessions.length, 2);
 
     const prompt2 = '总结 @src/auth.ts 的 login';
-    const task2 = await postJson<{ outcome: string }>('/api/task', { prompt: prompt2 });
+    const task2 = await postJson<{ outcome: string }>('/api/task', { prompt: prompt2, wait: true });
     assert.equal(task2.status, 200);
     const state2 = await getState();
     assert.equal(state2.sessionTitle, prompt2);
@@ -1066,11 +1066,11 @@ test('UI 桥接服务：多会话历史新建、切换、重命名、删除与�
       400,
     );
 
-    // 运行中禁止新建/切换/删除会话。
+    // 任务并发：运行中可新建/切换会话，其他会话可并行执行任务；同会话重复提交拒绝。
     pendingTask = fetch(`${handle.url}/api/task`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: '阻塞测试' }),
+      body: JSON.stringify({ wait: true, prompt: '阻塞测试' }),
     });
     let busySeen = false;
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -1081,9 +1081,32 @@ test('UI 桥接服务：多会话历史新建、切换、重命名、删除与�
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.equal(busySeen, true);
-    assert.equal((await postJson('/api/sessions', {})).status, 409);
-    assert.equal((await postJson('/api/sessions/switch', { id: secondId })).status, 409);
-    assert.equal((await postJson('/api/sessions/delete', { id: secondId })).status, 409);
+    assert.equal((await postJson('/api/task', { prompt: '同会话重复' })).status, 409);
+
+    const concurrentCreated = await postJson<{ ok: boolean; state: StateView }>('/api/sessions', {});
+    assert.equal(concurrentCreated.status, 200);
+    const thirdId = concurrentCreated.body.state.sessionId;
+    assert.notEqual(thirdId, firstId);
+
+    const switchedWhileBusy = await postJson<{ ok: boolean; state: StateView }>('/api/sessions/switch', {
+      id: secondId,
+    });
+    assert.equal(switchedWhileBusy.status, 200);
+    assert.equal(switchedWhileBusy.body.state.sessionId, secondId);
+    assert.equal(switchedWhileBusy.body.state.busy, false);
+    const concurrentTask = await postJson<{ outcome: string }>('/api/task', { prompt: '并发会话任务', wait: true });
+    assert.equal(concurrentTask.status, 200);
+    assert.equal(concurrentTask.body.outcome, 'completed');
+
+    const deletedThird = await postJson<{ ok: boolean }>('/api/sessions/delete', { id: thirdId });
+    assert.equal(deletedThird.status, 200);
+
+    const switchedBack = await postJson<{ ok: boolean; state: StateView }>('/api/sessions/switch', {
+      id: firstId,
+    });
+    assert.equal(switchedBack.status, 200);
+    assert.equal(switchedBack.body.state.busy, true);
+
     release();
     const blockedRes = await pendingTask;
     pendingTask = undefined;
@@ -1093,7 +1116,9 @@ test('UI 桥接服务：多会话历史新建、切换、重命名、删除与�
     assert.equal(afterBlocked.sessionTitle, '密码校验分析');
     assert.ok(afterBlocked.events.some((ev) => ev.type === 'user.message' && ev.data.text === '阻塞测试'));
     // 切回历史会话后继续对话时，模型请求中应包含重建的既有上下文。
-    const blockedRequest = seenRequests.at(-1);
+    const blockedRequest = seenRequests
+      .filter((req) => req.messages.at(-1)?.role === 'user' && req.messages.at(-1)?.content === '阻塞测试')
+      .at(-1);
     assert.ok(blockedRequest);
     assert.ok(blockedRequest.messages.some((m) => m.role === 'user' && m.content === prompt1));
     assert.ok(
@@ -1160,6 +1185,7 @@ test('UI 桥接服务：多会话历史新建、切换、重命名、删除与�
 
     const seenBeforeRestartTask = seenRequests.length;
     const taskAfterRestart = await postJson<{ outcome: string }>('/api/task', {
+      wait: true,
       prompt: '重启后继续',
     });
     assert.equal(taskAfterRestart.status, 200);

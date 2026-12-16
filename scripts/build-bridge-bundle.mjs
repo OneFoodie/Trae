@@ -168,6 +168,15 @@ async function main() {
   await copyWebTreeSitter();
   await copyTreeSitterWasms();
 
+  // 打包校验要求内置 workspace 目录占位；实际工程目录仍由用户在启动时选择。
+  const builtinWorkspace = path.join(outRoot, 'workspace');
+  await mkdir(builtinWorkspace, { recursive: true });
+  await writeFile(
+    path.join(builtinWorkspace, 'README.md'),
+    '# Loom 内置工作区占位\n\n实际工程目录由用户在启动界面选择；本目录仅用于打包结构校验。\n',
+    'utf8',
+  );
+
   const ptyPrebuilds = await exists(path.join(outRoot, 'node_modules', 'node-pty', 'prebuilds'))
     ? (await readdir(path.join(outRoot, 'node_modules', 'node-pty', 'prebuilds'), { withFileTypes: true }))
         .filter((entry) => entry.isDirectory())

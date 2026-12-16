@@ -7,6 +7,8 @@ export interface AgentProfile {
   description: string;
   /** 可选附加指令：留空时不做任何额外处理（默认开发模式即为空）。 */
   instruction: string;
+  /** F-20 可选模型名覆盖：留空时继承全局模型，填写后该智能体任务使用指定模型。 */
+  model?: string;
 }
 
 export const DEFAULT_AGENT_ID = 'development';

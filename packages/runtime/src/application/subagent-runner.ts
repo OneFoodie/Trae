@@ -12,9 +12,8 @@ import {
 } from '@loom/tools';
 import { evaluateToolCall, type PolicyMode } from '../domain/policy.ts';
 import {
-  GENERAL_SUBAGENT_SYSTEM_PROMPT,
   parseSubagentConclusion,
-  SUBAGENT_SYSTEM_PROMPT,
+  resolveSubagentProfile,
 } from '../domain/subagent-conclusion.ts';
 import type { ArtifactRepository } from '../domain/ports.ts';
 import type { ApprovalHandler } from './contracts.ts';
@@ -31,6 +30,9 @@ export interface SubagentRunnerDeps {
   policyMode?: PolicyMode;
   platform?: NodeJS.Platform;
   skills?: ReadonlyMap<string, LoadedSkill>;
+  /** F-21 子代理轨迹回调：步骤推进与工具调用结果。 */
+  onStep?: (step: number) => void;
+  onTool?: (info: { tool: string; ok: boolean; summary: string }) => void;
 }
 
 function errorToolResult(summary: string): ToolResult {
@@ -51,7 +53,11 @@ export async function runSubagent(
 ): Promise<ToolResult> {
   const startedAt = Date.now();
   const task = input.task.trim();
-  const general = input.mode !== 'readonly';
+  const profile = resolveSubagentProfile({
+    ...(input.kind ? { kind: input.kind } : {}),
+    ...(input.mode ? { mode: input.mode } : {}),
+  });
+  const general = profile.mode !== 'readonly';
   const maxSteps = Math.min(8, Math.max(1, input.maxSteps ?? (general ? 6 : 4)));
   const provider = deps.subagentProvider ?? deps.provider;
   const excluded = new Set(['spawn_agent', 'ask_user', 'tool_search', 'mcp_call']);
@@ -63,7 +69,7 @@ export async function runSubagent(
   const allowed = new Set(defs.map((def) => def.name));
   const specs = defs.map(toModelSpec);
   const messages: ModelMessage[] = [
-    { role: 'system', content: general ? GENERAL_SUBAGENT_SYSTEM_PROMPT : SUBAGENT_SYSTEM_PROMPT },
+    { role: 'system', content: profile.systemPrompt },
     {
       role: 'user',
       content:
@@ -133,6 +139,7 @@ export async function runSubagent(
   try {
     for (let step = 0; step < maxSteps; step++) {
       if (signal.aborted) break;
+      deps.onStep?.(step + 1);
       const calls: ToolCall[] = [];
       let text = '';
       for await (const event of provider.infer({ messages, tools: specs, signal })) {
@@ -150,6 +157,7 @@ export async function runSubagent(
         calls.map(async (call) => ({ call, result: await executeCall(call) })),
       );
       for (const { call, result } of results) {
+        deps.onTool?.({ tool: call.tool, ok: result.ok, summary: result.summary });
         messages.push({
           role: 'tool',
           toolCallId: call.callId,

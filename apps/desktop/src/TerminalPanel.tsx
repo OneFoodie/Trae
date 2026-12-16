@@ -23,31 +23,85 @@ type StreamPayload =
   | { type: 'exit'; exitCode: number }
   | { type: 'error'; message: string };
 
-const TERMINAL_THEME = {
-  background: '#0b0e14',
-  foreground: '#c9d3e6',
-  cursor: '#8aa2ff',
-  selectionBackground: 'rgba(93,124,255,.35)',
-  black: '#0b0e14',
-  red: '#f06a6a',
-  green: '#3ecf8e',
-  yellow: '#e6b450',
-  blue: '#5d7cff',
-  magenta: '#b58cff',
-  cyan: '#56b6c2',
-  white: '#c9d3e6',
-  brightBlack: '#5b6880',
-  brightRed: '#ff8a8a',
-  brightGreen: '#5ee0aa',
-  brightYellow: '#f5cc6e',
-  brightBlue: '#8aa2ff',
-  brightMagenta: '#c9a8ff',
-  brightCyan: '#7dd3de',
-  brightWhite: '#eef2fa',
-};
+function cssVar(style: CSSStyleDeclaration, name: string, fallback: string): string {
+  const value = style.getPropertyValue(name).trim();
+  return value.length > 0 ? value : fallback;
+}
+
+/** 根据当前界面主题生成 xterm 配色，使底部终端与整体风格保持一致。 */
+function buildTerminalTheme(): Record<string, string> {
+  const root = document.documentElement;
+  const style = getComputedStyle(root);
+  const light = root.dataset.themeMode === 'light';
+  const background = cssVar(style, '--surface-bottom', '#0b0e14');
+  const foreground = cssVar(style, '--text', '#c9d3e6');
+  const accent = cssVar(style, '--accent', '#5d7cff');
+  const accent2 = cssVar(style, '--accent-2', '#8aa2ff');
+  const red = cssVar(style, '--red', '#f06a6a');
+  const green = cssVar(style, '--green', '#3ecf8e');
+  const yellow = cssVar(style, '--yellow', '#e6b450');
+  const magenta = cssVar(style, '--purple', '#b58cff');
+  const text2 = cssVar(style, '--text-2', '#9ba6ba');
+  const text3 = cssVar(style, '--text-3', '#647087');
+  const selection = `color-mix(in srgb, ${accent} ${light ? '24%' : '35%'}, transparent)`;
+  if (light) {
+    return {
+      background,
+      foreground,
+      cursor: accent,
+      selectionBackground: selection,
+      black: '#2d2a24',
+      red,
+      green,
+      yellow,
+      blue: accent,
+      magenta,
+      cyan: '#2b8a9a',
+      white: '#e6e1d7',
+      brightBlack: text3,
+      brightRed: red,
+      brightGreen: green,
+      brightYellow: yellow,
+      brightBlue: accent2,
+      brightMagenta: magenta,
+      brightCyan: '#3aa1b3',
+      brightWhite: text2,
+    };
+  }
+  return {
+    background,
+    foreground,
+    cursor: accent2,
+    selectionBackground: selection,
+    black: background,
+    red,
+    green,
+    yellow,
+    blue: accent,
+    magenta,
+    cyan: '#56b6c2',
+    white: foreground,
+    brightBlack: text3,
+    brightRed: red,
+    brightGreen: green,
+    brightYellow: yellow,
+    brightBlue: accent2,
+    brightMagenta: '#c9a8ff',
+    brightCyan: '#7dd3de',
+    brightWhite: '#eef2fa',
+  };
+}
 
 /** 底部面板的真实交互终端：连接桥接服务的持久 PTY 会话，支持输入、粘贴、缩放与重启。 */
-export function TerminalPanel({ fontSize = 12 }: { fontSize?: number }) {
+export function TerminalPanel({
+  fontSize = 12,
+  themeKey = 'midnight',
+  accentColor = null,
+}: {
+  fontSize?: number;
+  themeKey?: string;
+  accentColor?: string | null;
+}) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -124,7 +178,7 @@ export function TerminalPanel({ fontSize = 12 }: { fontSize?: number }) {
       fontSize: fontSizeRef.current,
       lineHeight: 1.25,
       scrollback: 3000,
-      theme: TERMINAL_THEME,
+      theme: buildTerminalTheme(),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -183,6 +237,12 @@ export function TerminalPanel({ fontSize = 12 }: { fontSize?: number }) {
       inputChainRef.current = Promise.resolve();
     };
   }, [sendResize, startSession]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.theme = buildTerminalTheme();
+  }, [themeKey, accentColor]);
 
   useEffect(() => {
     const term = termRef.current;

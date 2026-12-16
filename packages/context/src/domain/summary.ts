@@ -1,12 +1,22 @@
 import type { ModelMessage } from '@loom/protocol';
 
 export interface StructuredSummary {
+  /** 任务目标。 */
   goal: string;
+  /** 已完成项。 */
   done: string[];
   facts: string[];
+  /** 待验证项。 */
   open: string[];
+  /** 修改文件（路径 → 哈希或说明）。 */
   files: Record<string, string>;
   avoid: string[];
+  /** 执行命令与结果（F-13 结构化摘要固定字段）。 */
+  commands?: string[];
+  /** 失败原因。 */
+  failures?: string[];
+  /** 下一步。 */
+  nextSteps?: string[];
 }
 
 export const SUMMARY_PREFIX = '[历史摘要]';
@@ -33,7 +43,7 @@ export function normalizeSummary(value: unknown): StructuredSummary | null {
       if (typeof hash === 'string') files[file] = hash;
     }
   }
-  return {
+  const summary: StructuredSummary = {
     goal: typeof obj.goal === 'string' ? obj.goal.trim() : '',
     done: toStringArray(obj.done),
     facts: toStringArray(obj.facts),
@@ -41,6 +51,11 @@ export function normalizeSummary(value: unknown): StructuredSummary | null {
     files,
     avoid: toStringArray(obj.avoid),
   };
+  // 兼容旧摘要：仅当模型/输入提供这些字段时才写入，避免改变既有序列化结构。
+  if (Array.isArray(obj.commands)) summary.commands = toStringArray(obj.commands);
+  if (Array.isArray(obj.failures)) summary.failures = toStringArray(obj.failures);
+  if (Array.isArray(obj.nextSteps)) summary.nextSteps = toStringArray(obj.nextSteps);
+  return summary;
 }
 
 /** 解析模型输出的 JSON（允许 ```json 围栏或前后夹杂少量文本）。 */
@@ -71,7 +86,7 @@ export function mergeSummaries(
 ): StructuredSummary {
   if (!previous) return next;
   const dedupe = (a: string[], b: string[]): string[] => [...new Set([...a, ...b])];
-  return {
+  const merged: StructuredSummary = {
     goal: next.goal || previous.goal,
     done: dedupe(previous.done, next.done),
     facts: dedupe(previous.facts, next.facts),
@@ -79,6 +94,16 @@ export function mergeSummaries(
     files: { ...previous.files, ...next.files },
     avoid: dedupe(previous.avoid, next.avoid),
   };
+  if (previous.commands || next.commands) {
+    merged.commands = dedupe(previous.commands ?? [], next.commands ?? []);
+  }
+  if (previous.failures || next.failures) {
+    merged.failures = dedupe(previous.failures ?? [], next.failures ?? []);
+  }
+  if (previous.nextSteps || next.nextSteps) {
+    merged.nextSteps = dedupe(previous.nextSteps ?? [], next.nextSteps ?? []);
+  }
+  return merged;
 }
 
 export function renderSummary(summary: StructuredSummary): string {

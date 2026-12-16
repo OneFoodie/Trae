@@ -52,7 +52,7 @@ export async function handleFsRoutes(
   }
 
   if (req.method === 'POST' && pathname === '/api/workspace/switch') {
-    if (ctx.isBusy()) {
+    if (ctx.hasRunningTasks()) {
       sendJson(res, 409, { error: '当前有任务在运行，请等待完成后再切换工作区' });
       return true;
     }
@@ -68,6 +68,15 @@ export async function handleFsRoutes(
     } catch (err) {
       const status = err instanceof FsAccessError ? err.status : 500;
       sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/workspace/reveal') {
+    try {
+      sendJson(res, 200, { ok: true, ...(await ctx.revealWorkspaceRoot()) });
+    } catch (err) {
+      sendOpError(res, err);
     }
     return true;
   }
@@ -95,6 +104,33 @@ export async function handleFsRoutes(
 
   if (req.method === 'GET' && pathname === '/api/blocks/mcp') {
     sendJson(res, 200, { servers: ctx.listMcpServers() });
+    return true;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/mcp/probe') {
+    sendJson(res, 200, { servers: await ctx.probeMcpServers() });
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/blocks/files') {
+    const rawLimit = Number(url.searchParams.get('limit') ?? 2000);
+    const limit = Number.isFinite(rawLimit) ? Math.min(5000, Math.max(1, Math.floor(rawLimit))) : 2000;
+    try {
+      sendJson(res, 200, { files: await ctx.listWorkspaceFiles(limit) });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/blocks/symbols') {
+    const rawLimit = Number(url.searchParams.get('limit') ?? 500);
+    const limit = Number.isFinite(rawLimit) ? Math.min(1000, Math.max(1, Math.floor(rawLimit))) : 500;
+    try {
+      sendJson(res, 200, { symbols: await ctx.listWorkspaceSymbols(limit) });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
     return true;
   }
 

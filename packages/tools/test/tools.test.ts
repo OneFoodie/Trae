@@ -12,6 +12,7 @@ import {
   loadMcpServersFromEnv,
   McpManager,
   truncateUtf8,
+  ToolRegistry,
   type ToolContext,
 } from '../src/index.ts';
 import {
@@ -658,4 +659,66 @@ test('task_todo 校验状态并回调更新计划', async () => {
     assert.equal(bad.ok, false);
     assert.match(bad.summary, /status 非法/);
   });
+});
+
+test('registry 执行强制工具超时并返回结构化错误', async () => {
+  const registry = new ToolRegistry().register({
+    name: 'slow_tool',
+    title: '慢工具',
+    description: '等待很久',
+    inputSchema: { type: 'object', properties: {} },
+    sideEffect: 'read',
+    parallelSafe: false,
+    approval: 'never',
+    timeoutMs: 25,
+    maxOutputBytes: 1024,
+    execute: () =>
+      new Promise((resolve) => {
+        setTimeout(
+          () =>
+            resolve({
+              ok: true,
+              summary: 'done',
+              content: [],
+              metrics: { ms: 0, bytes: 0, truncated: false },
+            }),
+          200,
+        );
+      }),
+  });
+  const startedAt = Date.now();
+  const timedOut = await registry.execute('slow_tool', {}, {} as ToolContext);
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.retryable, true);
+  assert.equal(timedOut.error?.code, 'TOOL_TIMEOUT');
+  assert.equal(timedOut.error?.retryable, true);
+  assert.ok(timedOut.error?.suggested_action);
+  assert.equal(timedOut.error?.context?.tool, 'slow_tool');
+  assert.ok(Date.now() - startedAt < 180);
+
+  const invalid = await registry.execute('slow_tool', [], {} as ToolContext);
+  assert.equal(invalid.error?.code, 'TOOL_ARGUMENTS_INVALID');
+  const unknown = await registry.execute('nope', {}, {} as ToolContext);
+  assert.equal(unknown.error?.code, 'TOOL_NOT_FOUND');
+  assert.equal(unknown.error?.retryable, false);
+
+  const throwing = new ToolRegistry().register({
+    name: 'boom',
+    title: '抛错',
+    description: '抛错',
+    inputSchema: { type: 'object', properties: {} },
+    sideEffect: 'read',
+    parallelSafe: false,
+    approval: 'never',
+    timeoutMs: 1000,
+    maxOutputBytes: 1024,
+    execute: async () => {
+      throw new Error('炸了');
+    },
+  });
+  const failed = await throwing.execute('boom', {}, {} as ToolContext);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error?.code, 'TOOL_EXECUTION_ERROR');
+  assert.equal(failed.error?.retryable, true);
+  assert.ok(failed.error?.suggested_action);
 });

@@ -17,12 +17,15 @@ export interface StructuredSummarizerOptions {
 }
 
 const SUMMARY_SYSTEM_PROMPT = `你是 Loom 的历史压缩器。请把提供的早期对话压缩为严格的 JSON 对象，不要输出 Markdown 或其他文字。
-JSON 字段：
-- goal: 用户总体目标（字符串）
-- done: 已完成事项（字符串数组）
+JSON 必须固定包含以下字段（没有内容时使用空数组/空对象，不要省略字段）：
+- goal: 任务目标（字符串）
+- done: 已完成项（字符串数组）
+- files: 修改文件（对象：文件路径 → 内容哈希或简短说明）
+- commands: 执行命令与结果（字符串数组，如 "npm test → 通过" 或 "npm run build → 失败：TS2345"）
+- failures: 失败原因（字符串数组）
+- open: 待验证项（字符串数组）
+- nextSteps: 下一步（字符串数组）
 - facts: 必须保留的事实、约束、结论（字符串数组）
-- open: 未完成或待验证事项（字符串数组）
-- files: 文件路径到内容哈希或简短说明的对象
 - avoid: 避免重复的错误与踩坑提醒（字符串数组）
 如果提供了 previous，请在其基础上合并更新，保留仍然有效的信息；不要编造未出现的事实。
 请确保输出是合法 json。`;

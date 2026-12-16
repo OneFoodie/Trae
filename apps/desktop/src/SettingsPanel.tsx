@@ -20,6 +20,7 @@ import {
   type VendorId,
 } from '../shared/model-vendors';
 import { DEFAULT_AGENTS, type AgentProfile } from '../shared/agent-profiles';
+import { normalizeAccentColor, themePresetOf, THEME_PRESETS, type ThemeId } from './themes';
 
 type ProviderKind = 'mock' | 'openai';
 type KeyField = 'modelApiKey' | 'summaryApiKey' | 'embeddingApiKey';
@@ -48,6 +49,20 @@ interface PublicSettings {
   embeddingBaseUrl: string;
   embeddingModel: string;
   terminalShell: string;
+  webSearchEnabled: boolean;
+  webSearchEndpoint: string;
+  fetchAllowlist: string;
+  classifierModel: string;
+  criticModel: string;
+  explorerModel: string;
+  modelInputPricePerMillion: number;
+  modelOutputPricePerMillion: number;
+  quotaMaxTokens: number;
+  quotaMaxToolCalls: number;
+  quotaMaxDurationMs: number;
+  approvalTimeoutMs: number;
+  subagentMaxConcurrent: number;
+  subagentMaxSteps: number;
   mcpServers: unknown[];
   agents: AgentProfile[];
   defaultAgent: string;
@@ -72,6 +87,20 @@ function defaultSettings(): PublicSettings {
     embeddingBaseUrl: '',
     embeddingModel: 'text-embedding-3-small',
     terminalShell: '',
+    webSearchEnabled: true,
+    webSearchEndpoint: '',
+    fetchAllowlist: '',
+    classifierModel: '',
+    criticModel: '',
+    explorerModel: '',
+    modelInputPricePerMillion: 0,
+    modelOutputPricePerMillion: 0,
+    quotaMaxTokens: 0,
+    quotaMaxToolCalls: 0,
+    quotaMaxDurationMs: 0,
+    approvalTimeoutMs: 120000,
+    subagentMaxConcurrent: 2,
+    subagentMaxSteps: 6,
     mcpServers: [],
     agents: DEFAULT_AGENTS.map((agent) => ({ ...agent })),
     defaultAgent: DEFAULT_AGENTS[0]!.id,
@@ -96,6 +125,7 @@ function normalizeAgentProfiles(raw: unknown): AgentProfile[] {
         name: row.name,
         description: typeof row.description === 'string' ? row.description : '',
         instruction: typeof row.instruction === 'string' ? row.instruction : '',
+        ...(typeof row.model === 'string' && row.model.trim().length > 0 ? { model: row.model } : {}),
       });
     }
   }
@@ -129,6 +159,10 @@ function normalizeSettings(raw: unknown): PublicSettings {
   const record = raw as Record<string, unknown>;
   const text = (key: keyof FormState, fallback: string): string =>
     typeof record[key] === 'string' ? (record[key] as string) : fallback;
+  const num = (key: keyof FormState, fallback: number): number => {
+    const value = record[key];
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+  };
   const modelBaseUrl = text('modelBaseUrl', base.modelBaseUrl);
   const agents = normalizeAgentProfiles(record.agents);
   const defaultAgent =
@@ -146,6 +180,20 @@ function normalizeSettings(raw: unknown): PublicSettings {
     embeddingBaseUrl: text('embeddingBaseUrl', base.embeddingBaseUrl),
     embeddingModel: text('embeddingModel', base.embeddingModel),
     terminalShell: text('terminalShell', base.terminalShell),
+    webSearchEnabled: record.webSearchEnabled !== false,
+    webSearchEndpoint: text('webSearchEndpoint', base.webSearchEndpoint),
+    fetchAllowlist: text('fetchAllowlist', base.fetchAllowlist),
+    classifierModel: text('classifierModel', base.classifierModel),
+    criticModel: text('criticModel', base.criticModel),
+    explorerModel: text('explorerModel', base.explorerModel),
+    modelInputPricePerMillion: num('modelInputPricePerMillion', 0),
+    modelOutputPricePerMillion: num('modelOutputPricePerMillion', 0),
+    quotaMaxTokens: num('quotaMaxTokens', 0),
+    quotaMaxToolCalls: num('quotaMaxToolCalls', 0),
+    quotaMaxDurationMs: num('quotaMaxDurationMs', 0),
+    approvalTimeoutMs: num('approvalTimeoutMs', 120000),
+    subagentMaxConcurrent: num('subagentMaxConcurrent', 2),
+    subagentMaxSteps: num('subagentMaxSteps', 6),
     mcpServers: Array.isArray(record.mcpServers) ? record.mcpServers : [],
     agents,
     defaultAgent,
@@ -169,6 +217,20 @@ function formFromSettings(settings: PublicSettings): FormState {
     embeddingBaseUrl: settings.embeddingBaseUrl,
     embeddingModel: settings.embeddingModel,
     terminalShell: settings.terminalShell,
+    webSearchEnabled: settings.webSearchEnabled,
+    webSearchEndpoint: settings.webSearchEndpoint,
+    fetchAllowlist: settings.fetchAllowlist,
+    classifierModel: settings.classifierModel,
+    criticModel: settings.criticModel,
+    explorerModel: settings.explorerModel,
+    modelInputPricePerMillion: settings.modelInputPricePerMillion,
+    modelOutputPricePerMillion: settings.modelOutputPricePerMillion,
+    quotaMaxTokens: settings.quotaMaxTokens,
+    quotaMaxToolCalls: settings.quotaMaxToolCalls,
+    quotaMaxDurationMs: settings.quotaMaxDurationMs,
+    approvalTimeoutMs: settings.approvalTimeoutMs,
+    subagentMaxConcurrent: settings.subagentMaxConcurrent,
+    subagentMaxSteps: settings.subagentMaxSteps,
     accessMode: settings.accessMode,
   };
 }
@@ -255,6 +317,21 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
   });
   const [clearKeys, setClearKeys] = useState<Set<KeyField>>(new Set());
   const [mcpServersText, setMcpServersText] = useState('[]');
+  const [mcpStatuses, setMcpStatuses] = useState<
+    Array<{ name: string; transport?: string; connected?: boolean; tools?: number; state?: string; error?: string }>
+  >([]);
+  const [mcpProbing, setMcpProbing] = useState(false);
+  const [modelCaps, setModelCaps] = useState<{
+    model: string;
+    capabilities: {
+      maxContextTokens?: number;
+      longContext?: boolean;
+      vision?: boolean;
+      thinking?: boolean;
+      parallelTools?: boolean;
+    };
+    degradations: string[];
+  } | null>(null);
   const [agentProfiles, setAgentProfiles] = useState<AgentProfile[]>(() =>
     DEFAULT_AGENTS.map((agent) => ({ ...agent })),
   );
@@ -264,12 +341,16 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
   const [memorySaving, setMemorySaving] = useState(false);
   const [fontSize, setFontSize] = useState<number>(clampTerminalFontSize(uiPrefs.terminalFontSize));
   const [locale, setLocale] = useState<Locale>(normalizeLocale(uiPrefs.locale));
+  const [theme, setTheme] = useState<ThemeId>(uiPrefs.theme);
+  const [accentColor, setAccentColor] = useState<string | null>(uiPrefs.accentColor);
   const fontSizeRef = useRef(fontSize);
   fontSizeRef.current = fontSize;
   const initialRef = useRef<{
     form: FormState;
     fontSize: number;
     locale: Locale;
+    theme: ThemeId;
+    accentColor: string | null;
     mcpServersText: string;
     agentsText: string;
     defaultAgent: string;
@@ -280,19 +361,25 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
     const nextForm = formFromSettings(loaded);
     const nextMcpText = JSON.stringify(loaded.mcpServers ?? [], null, 2);
     const nextAgents = loaded.agents.map((agent) => ({ ...agent }));
+    const nextTheme = uiPrefs.theme;
+    const nextAccent = normalizeAccentColor(uiPrefs.accentColor);
     setForm(nextForm);
     setMcpServersText(nextMcpText);
     setAgentProfiles(nextAgents);
     setDefaultAgent(loaded.defaultAgent);
+    setTheme(nextTheme);
+    setAccentColor(nextAccent);
     initialRef.current = {
       form: nextForm,
       fontSize: clampTerminalFontSize(fontSizeRef.current),
       locale: normalizeLocale(uiPrefs.locale),
+      theme: nextTheme,
+      accentColor: nextAccent,
       mcpServersText: nextMcpText,
       agentsText: JSON.stringify(nextAgents),
       defaultAgent: loaded.defaultAgent,
     };
-  }, [uiPrefs.locale]);
+  }, [uiPrefs.locale, uiPrefs.theme, uiPrefs.accentColor]);
 
   const loadSettings = useCallback(async (): Promise<void> => {
     setLoading(true);
@@ -312,8 +399,71 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
     }
   }, [applyLoaded]);
 
+  const loadMcpStatuses = useCallback(async (): Promise<void> => {
+    try {
+      const res = await fetch(api('/api/blocks/mcp'));
+      const data = (await res.json().catch(() => ({}))) as {
+        servers?: Array<{
+          name: string;
+          transport?: string;
+          connected?: boolean;
+          tools?: number;
+          state?: string;
+          error?: string;
+        }>;
+      };
+      if (res.ok && Array.isArray(data.servers)) setMcpStatuses(data.servers);
+    } catch {
+      // MCP 状态读取失败不阻塞设置界面。
+    }
+  }, []);
+
+  const probeMcp = useCallback(async (): Promise<void> => {
+    setMcpProbing(true);
+    try {
+      const res = await fetch(api('/api/mcp/probe'), { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as {
+        servers?: Array<{
+          name: string;
+          transport?: string;
+          connected?: boolean;
+          tools?: number;
+          state?: string;
+          error?: string;
+        }>;
+      };
+      if (res.ok && Array.isArray(data.servers)) setMcpStatuses(data.servers);
+    } catch {
+      // 探活失败由状态列表保持旧值展示。
+    } finally {
+      setMcpProbing(false);
+    }
+  }, []);
+
+  const modelNameForCaps = form?.modelName ?? '';
+  useEffect(() => {
+    if (!modelNameForCaps) {
+      setModelCaps(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(api(`/api/model-capabilities?model=${encodeURIComponent(modelNameForCaps)}`));
+        const data = (await res.json().catch(() => null)) as typeof modelCaps;
+        if (!cancelled && res.ok && data) setModelCaps(data);
+      } catch {
+        // 能力探测失败不影响设置界面。
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [modelNameForCaps]);
+
   useEffect(() => {
     void loadSettings();
+    void loadMcpStatuses();
     void (async () => {
       try {
         const res = await fetch(api('/api/memory'));
@@ -323,7 +473,7 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
         // 记忆读取失败不阻塞设置界面。
       }
     })();
-  }, [loadSettings]);
+  }, [loadSettings, loadMcpStatuses]);
 
   const saveMemory = useCallback(async () => {
     setMemorySaving(true);
@@ -381,13 +531,15 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
     if (!initial || !form) return false;
     if (fontSize !== initial.fontSize) return true;
     if (locale !== initial.locale) return true;
+    if (theme !== initial.theme) return true;
+    if (normalizeAccentColor(accentColor) !== initial.accentColor) return true;
     if (mcpServersText !== initial.mcpServersText) return true;
     if (JSON.stringify(agentProfiles) !== initial.agentsText) return true;
     if (defaultAgent !== initial.defaultAgent) return true;
     if (clearKeys.size > 0) return true;
     if (KEY_FIELDS.some((field) => keys[field].trim().length > 0)) return true;
     return (Object.keys(form) as Array<keyof FormState>).some((key) => form[key] !== initial.form[key]);
-  }, [form, fontSize, locale, mcpServersText, agentProfiles, defaultAgent, clearKeys, keys]);
+  }, [form, fontSize, locale, theme, accentColor, mcpServersText, agentProfiles, defaultAgent, clearKeys, keys]);
 
   const handleClose = useCallback(async () => {
     if (saving) return;
@@ -508,6 +660,7 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
         name: agent.name.trim(),
         description: agent.description.trim(),
         instruction: agent.instruction.trim(),
+        model: (agent.model ?? '').trim(),
       }));
       const res = await fetch(api('/api/settings'), {
         method: 'POST',
@@ -542,23 +695,38 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
       setKeys({ modelApiKey: '', summaryApiKey: '', embeddingApiKey: '' });
       setClearKeys(new Set());
       const normalizedLocale = normalizeLocale(locale);
+      const normalizedAccent = normalizeAccentColor(accentColor);
       if (
         normalizedFontSize !== initialRef.current?.fontSize ||
-        normalizedLocale !== initialRef.current?.locale
+        normalizedLocale !== initialRef.current?.locale ||
+        theme !== initialRef.current?.theme ||
+        normalizedAccent !== initialRef.current?.accentColor
       ) {
-        onApplyUiPrefs({ terminalFontSize: normalizedFontSize, locale: normalizedLocale });
+        onApplyUiPrefs({
+          terminalFontSize: normalizedFontSize,
+          locale: normalizedLocale,
+          theme,
+          accentColor: normalizedAccent,
+        });
       }
       setFontSize(normalizedFontSize);
       setLocale(normalizedLocale);
+      setTheme(theme);
+      setAccentColor(normalizedAccent);
       initialRef.current = {
         form: nextForm,
         fontSize: normalizedFontSize,
         locale: normalizedLocale,
+        theme,
+        accentColor: normalizedAccent,
         mcpServersText: nextMcpText,
         agentsText: JSON.stringify(nextAgents),
         defaultAgent: saved.defaultAgent,
       };
-      setSavedNotice('设置已保存：模型、检索与终端配置将在重启 Loom 后生效；智能体配置与界面偏好已立即应用。');
+      setSavedNotice(
+        '设置已保存：模型服务、MCP、Web 搜索、摘要/检索、费用与配额均已热更新（运行中任务在下一步生效）；终端 shell 对新会话生效；智能体配置与界面偏好已立即应用。',
+      );
+      void loadMcpStatuses();
       onSaved?.();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
@@ -570,6 +738,8 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
     form,
     fontSize,
     locale,
+    theme,
+    accentColor,
     mcpServersText,
     agentProfiles,
     defaultAgent,
@@ -577,10 +747,12 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
     clearKeys,
     onApplyUiPrefs,
     onSaved,
+    loadMcpStatuses,
   ]);
 
   const statuses = settings?.keyStatuses;
   const activeVendor = form ? findVendor(form.modelVendor) : findVendor(DEFAULT_VENDOR);
+  const activeThemePreset = themePresetOf(theme);
   const modelOptions =
     activeVendor.models.some((model) => model.id === form?.modelName) || !form?.modelName
       ? activeVendor.models
@@ -615,7 +787,7 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
               {savedNotice && <div className="settings-banner success">{savedNotice}</div>}
               {saveError && <div className="settings-banner error">{saveError}</div>}
               <div className="settings-note">
-                模型、检索与终端配置保存在本机设置文件中，重启 Loom 后生效；API Key 仅写入本地文件，不会回显到界面。
+                模型服务、MCP、Web 搜索、摘要/检索、费用与配额保存在本机设置文件中，保存后热更新并下一条消息生效（无需重启）；终端 shell 对新开终端会话生效。API Key 仅写入本地文件，不会回显到界面。
               </div>
 
               <section className="settings-section">
@@ -693,6 +865,16 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
                             spellCheck={false}
                           />
                         </label>
+                        <label className="settings-field">
+                          <span>模型覆盖（可选，留空继承全局模型）</span>
+                          <input
+                            value={agent.model ?? ''}
+                            maxLength={128}
+                            placeholder="例如 deepseek-reasoner / gpt-4.1-mini"
+                            onChange={(event) => updateAgent(agent.id, { model: event.target.value })}
+                            spellCheck={false}
+                          />
+                        </label>
                       </div>
                       <label className="settings-field">
                         <span>附加指令（可选，仅填写时才附加到任务提示词）</span>
@@ -722,6 +904,47 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
               </section>
 
               <section className="settings-section">
+                <div className="settings-section-title">多代理编排</div>
+                <div className="settings-note">
+                  spawn_agent 子代理支持 explorer / reviewer / editor / general 类型；此处配置全局并发上限与单子代理步数预算，保存后下一条消息生效。
+                </div>
+                <div className="settings-grid">
+                  <label className="settings-field">
+                    <span>子代理最大并发数（1-16）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={16}
+                      step={1}
+                      value={form.subagentMaxConcurrent}
+                      onChange={(event) =>
+                        updateField(
+                          'subagentMaxConcurrent',
+                          Math.min(16, Math.max(1, Math.floor(Number(event.target.value) || 2))),
+                        )
+                      }
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>单子代理最大步数预算（1-12）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={12}
+                      step={1}
+                      value={form.subagentMaxSteps}
+                      onChange={(event) =>
+                        updateField(
+                          'subagentMaxSteps',
+                          Math.min(12, Math.max(1, Math.floor(Number(event.target.value) || 6))),
+                        )
+                      }
+                    />
+                  </label>
+                </div>
+              </section>
+
+              <section className="settings-section">
                 <div className="settings-section-title">访问权限</div>
                 <div className="settings-note">
                   控制 Agent 对需要审批操作的处理方式；也可以在输入区左下角快捷切换，保存后立即生效。
@@ -734,7 +957,23 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
                         key={option.mode}
                         type="button"
                         className={`access-setting-option access-option-${option.mode} ${selected ? 'selected' : ''}`}
-                        onClick={() => updateField('accessMode', option.mode)}
+                        onClick={() => {
+                          if (option.mode === 'full' && !selected) {
+                            void (async () => {
+                              const ok = await confirmDialog({
+                                title: '开启完全访问（高风险）',
+                                message:
+                                  '完全访问模式下，Agent 将跳过所有审批门直接执行写文件、运行命令等操作。请确认你已了解风险并信任当前任务，可随时切换回人工/自动审批模式。',
+                                confirmText: '确认开启',
+                                cancelText: '取消',
+                                danger: true,
+                              });
+                              if (ok) updateField('accessMode', 'full');
+                            })();
+                            return;
+                          }
+                          updateField('accessMode', option.mode);
+                        }}
                         aria-pressed={selected}
                       >
                         <span className="access-option-text">
@@ -750,6 +989,21 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
                     );
                   })}
                 </div>
+                <label className="settings-field">
+                  <span>人工审批等待超时（毫秒，最小 1000，默认 120000）</span>
+                  <input
+                    type="number"
+                    min={1000}
+                    step={1000}
+                    value={form.approvalTimeoutMs}
+                    onChange={(event) =>
+                      updateField(
+                        'approvalTimeoutMs',
+                        Math.max(1000, Math.floor(Number(event.target.value) || 120000)),
+                      )
+                    }
+                  />
+                </label>
               </section>
 
               <section className="settings-section">
@@ -824,6 +1078,18 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
                   onToggleClear={() => toggleClearKey('modelApiKey')}
                 />
                 <div className="settings-note">{activeVendor.apiKeyHint}；API Key 仅保存到本机设置文件。</div>
+                {modelCaps && (
+                  <div className="settings-note">
+                    模型能力探测（{modelCaps.model}）：上下文 {modelCaps.capabilities.maxContextTokens ?? '-'} tok · 长上下文{' '}
+                    {modelCaps.capabilities.longContext === false ? '否' : '是'} · 视觉{' '}
+                    {modelCaps.capabilities.vision ? '支持' : '不支持'} · 推理{' '}
+                    {modelCaps.capabilities.thinking ? '支持' : '不支持'} · 并行工具{' '}
+                    {modelCaps.capabilities.parallelTools === false ? '不支持' : '支持'}
+                    {modelCaps.degradations.length > 0
+                      ? ` · 降级建议：${modelCaps.degradations.join('；')}`
+                      : ''}
+                  </div>
+                )}
               </section>
 
               <section className="settings-section">
@@ -855,6 +1121,35 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
                     spellCheck={false}
                   />
                 </label>
+                <div className="settings-grid">
+                  <label className="settings-field">
+                    <span>分类模型（可选，留空继承摘要模型）</span>
+                    <input
+                      value={form.classifierModel}
+                      placeholder="按角色路由：任务分类"
+                      onChange={(event) => updateField('classifierModel', event.target.value)}
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Critic 审阅模型（可选，留空继承摘要模型）</span>
+                    <input
+                      value={form.criticModel}
+                      placeholder="按角色路由：代码审阅"
+                      onChange={(event) => updateField('criticModel', event.target.value)}
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>子代理模型（可选，留空继承主模型）</span>
+                    <input
+                      value={form.explorerModel}
+                      placeholder="按角色路由：子代理/探索"
+                      onChange={(event) => updateField('explorerModel', event.target.value)}
+                      spellCheck={false}
+                    />
+                  </label>
+                </div>
                 <KeyFieldRow
                   label="摘要 API Key"
                   field="summaryApiKey"
@@ -914,9 +1209,113 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
               <UpdateSection />
 
               <section className="settings-section">
+                <div className="settings-section-title">Web 搜索与抓取</div>
+                <div className="settings-note">
+                  开启后 web_search 作为常驻工具提供给 Agent；联网操作仍受访问权限与审批约束（手动模式下需确认）。保存后下一条消息生效。
+                </div>
+                <label className="settings-field settings-toggle">
+                  <input
+                    type="checkbox"
+                    checked={form.webSearchEnabled}
+                    onChange={(event) => updateField('webSearchEnabled', event.target.checked)}
+                  />
+                  <span>启用 web_search 联网搜索</span>
+                </label>
+                <label className="settings-field">
+                  <span>搜索端点模板（留空使用默认 Bing，支持 {'{query}'} 与 {'{limit}'} 占位符）</span>
+                  <input
+                    value={form.webSearchEndpoint}
+                    placeholder="https://www.bing.com/search?q={query}&count={limit}"
+                    onChange={(event) => updateField('webSearchEndpoint', event.target.value)}
+                    spellCheck={false}
+                  />
+                </label>
+                <label className="settings-field">
+                  <span>出网域名白名单（逗号或空格分隔，留空沿用环境变量 LOOM_FETCH_ALLOWLIST）</span>
+                  <input
+                    value={form.fetchAllowlist}
+                    placeholder="例如：docs.python.org, github.com"
+                    onChange={(event) => updateField('fetchAllowlist', event.target.value)}
+                    spellCheck={false}
+                  />
+                </label>
+              </section>
+
+              <section className="settings-section">
+                <div className="settings-section-title">Token 费用与配额</div>
+                <div className="settings-note">
+                  费用按输入/输出 tokens 单价估算（设置后显示在输入区与预算详情中）；配额 0 表示不限，超限时任务会终止并提示。保存后下一条消息生效。
+                </div>
+                <div className="settings-grid">
+                  <label className="settings-field">
+                    <span>输入单价（元 / 百万 tokens）</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={0.01}
+                      value={form.modelInputPricePerMillion}
+                      onChange={(event) =>
+                        updateField('modelInputPricePerMillion', Math.max(0, Number(event.target.value) || 0))
+                      }
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>输出单价（元 / 百万 tokens）</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={0.01}
+                      value={form.modelOutputPricePerMillion}
+                      onChange={(event) =>
+                        updateField('modelOutputPricePerMillion', Math.max(0, Number(event.target.value) || 0))
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="settings-grid">
+                  <label className="settings-field">
+                    <span>会话 Token 配额上限（0 表示不限）</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1000}
+                      value={form.quotaMaxTokens}
+                      onChange={(event) =>
+                        updateField('quotaMaxTokens', Math.max(0, Math.floor(Number(event.target.value) || 0)))
+                      }
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>工具调用次数上限（0 表示不限）</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={form.quotaMaxToolCalls}
+                      onChange={(event) =>
+                        updateField('quotaMaxToolCalls', Math.max(0, Math.floor(Number(event.target.value) || 0)))
+                      }
+                    />
+                  </label>
+                </div>
+                <label className="settings-field">
+                  <span>单次任务时长上限（毫秒，0 表示不限）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1000}
+                    value={form.quotaMaxDurationMs}
+                    onChange={(event) =>
+                      updateField('quotaMaxDurationMs', Math.max(0, Math.floor(Number(event.target.value) || 0)))
+                    }
+                  />
+                </label>
+              </section>
+
+              <section className="settings-section">
                 <div className="settings-section-title">MCP 服务器</div>
                 <div className="settings-note">
-                  JSON 数组配置 MCP 长尾工具，支持 stdio（command/args）与 Streamable HTTP（url/headers）；保存后重启 Loom 生效。
+                  JSON 数组配置 MCP 长尾工具，支持 stdio（command/args）与 Streamable HTTP（url/headers）；保存后自动重连探活，下一条消息生效，不打断运行中的任务。
                 </div>
                 <textarea
                   className="memory-textarea"
@@ -929,6 +1328,41 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
                   }}
                   spellCheck={false}
                 />
+                <div className="mcp-health">
+                  {mcpStatuses.length === 0 && (
+                    <div className="settings-note">尚未配置 MCP 服务器；保存配置后会自动连接并在此显示健康状态。</div>
+                  )}
+                  {mcpStatuses.map((server) => {
+                    const stateLabel =
+                      server.state === 'connecting'
+                        ? '连接中…'
+                        : server.connected
+                          ? `已连接 · ${server.tools ?? 0} 个工具`
+                          : server.error
+                            ? `失败：${server.error}`
+                            : '未连接（发送消息或点击探活时自动连接）';
+                    const tone = server.connected ? 'ok' : server.error ? 'err' : server.state === 'connecting' ? 'pending' : 'idle';
+                    return (
+                      <div key={server.name} className={`mcp-health-row ${tone}`}>
+                        <span className="mcp-health-name">
+                          {server.name}
+                          {server.transport ? ` · ${server.transport}` : ''}
+                        </span>
+                        <span className="mcp-health-state">{stateLabel}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="memory-actions">
+                  <button
+                    type="button"
+                    className="ghost-sm"
+                    onClick={() => void probeMcp()}
+                    disabled={mcpProbing}
+                  >
+                    {mcpProbing ? '探活中…' : '重新探活 MCP'}
+                  </button>
+                </div>
               </section>
 
               <section className="settings-section">
@@ -970,6 +1404,82 @@ export function SettingsPanel({ uiPrefs, onApplyUiPrefs, onClose, onSaved }: Set
 
               <section className="settings-section">
                 <div className="settings-section-title">界面偏好</div>
+                <div className="settings-field">
+                  <span>整体界面风格（保存后立即生效）</span>
+                  <div className="theme-grid" role="radiogroup" aria-label="整体界面风格">
+                    {THEME_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={theme === preset.id}
+                        className={`theme-card ${theme === preset.id ? 'active' : ''}`}
+                        onClick={() => {
+                          setTheme(preset.id);
+                          setSavedNotice(null);
+                        }}
+                      >
+                        <span className="theme-swatches" aria-hidden="true">
+                          {preset.swatches.map((color, index) => (
+                            <span
+                              key={`${preset.id}-${index}`}
+                              className="theme-swatch"
+                              style={{ background: color }}
+                            />
+                          ))}
+                        </span>
+                        <span className="theme-card-text">
+                          <span className="theme-card-name">
+                            {preset.name}
+                            {preset.mode === 'light' && <span className="theme-mode-tag">浅色</span>}
+                          </span>
+                          <span className="theme-card-desc">{preset.description}</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="settings-field">
+                  <span>自定义强调色（可选，保存后覆盖所选主题的强调色）</span>
+                  <div className="accent-row">
+                    <input
+                      type="color"
+                      className="accent-color"
+                      value={normalizeAccentColor(accentColor) ?? activeThemePreset.accentHex}
+                      onChange={(event) => {
+                        setAccentColor(event.target.value);
+                        setSavedNotice(null);
+                      }}
+                      aria-label="选择自定义强调色"
+                    />
+                    <input
+                      type="text"
+                      className="accent-input"
+                      value={accentColor ?? ''}
+                      placeholder={`跟随主题（${activeThemePreset.accentHex}）`}
+                      spellCheck={false}
+                      onChange={(event) => {
+                        const value = event.target.value.trim();
+                        setAccentColor(value.length === 0 ? null : value);
+                        setSavedNotice(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="ghost-sm"
+                      disabled={accentColor === null || accentColor.length === 0}
+                      onClick={() => {
+                        setAccentColor(null);
+                        setSavedNotice(null);
+                      }}
+                    >
+                      跟随主题
+                    </button>
+                  </div>
+                  <div className="settings-note">
+                    当前主题默认强调色：{activeThemePreset.accentHex}；界面风格与强调色保存在本机界面偏好中。
+                  </div>
+                </div>
                 <label className="settings-field">
                   <span>界面语言 / Language</span>
                   <select

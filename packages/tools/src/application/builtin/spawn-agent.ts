@@ -7,7 +7,8 @@ export const spawnAgentTool: ToolDef = {
   description:
     '派生独立上下文的并行任务子代理并返回结构化结论。' +
     '默认 mode=general 为通用任务代理，可读写文件并按策略/审批执行命令，适合并行拆分独立子任务；' +
-    'mode=readonly 为只读 Explorer，仅允许读文件/检索，适合大范围定位。同一步可同时派生多个子代理并行执行。',
+    'mode=readonly 为只读 Explorer，仅允许读文件/检索，适合大范围定位。同一步可同时派生多个子代理并行执行。' +
+    '可通过 type 指定子代理类型：explorer（只读探索）、reviewer（只读审阅）、editor（最小改动编辑）、general（通用）。',
   inputSchema: {
     type: 'object',
     properties: {
@@ -17,6 +18,10 @@ export const spawnAgentTool: ToolDef = {
       mode: {
         type: 'string',
         description: '子代理模式：general（默认，通用任务/可写）或 readonly（只读 Explore）',
+      },
+      type: {
+        type: 'string',
+        description: '子代理类型：explorer / reviewer / editor / general（可选，优先于 mode）',
       },
     },
     required: ['task'],
@@ -34,10 +39,23 @@ export const spawnAgentTool: ToolDef = {
       ? input.paths.filter((item): item is string => typeof item === 'string')
       : undefined;
     const maxSteps = input.max_steps === undefined ? undefined : Number(input.max_steps);
-    const mode = input.mode === 'readonly' ? 'readonly' : 'general';
+    const rawType = typeof input.type === 'string' ? input.type.trim().toLowerCase() : '';
+    const kind =
+      rawType === 'explorer' || rawType === 'reviewer' || rawType === 'editor' || rawType === 'general'
+        ? (rawType as 'explorer' | 'reviewer' | 'editor' | 'general')
+        : undefined;
+    const mode =
+      kind === 'explorer' || kind === 'reviewer'
+        ? 'readonly'
+        : kind === 'editor' || kind === 'general'
+          ? 'general'
+          : input.mode === 'readonly'
+            ? 'readonly'
+            : 'general';
     return ctx.spawnAgent({
       task,
       mode,
+      ...(kind ? { kind } : {}),
       ...(paths && paths.length > 0 ? { paths } : {}),
       ...(maxSteps !== undefined ? { maxSteps } : {}),
     });

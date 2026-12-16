@@ -43,6 +43,7 @@ export function validateAgainstSchema(schema: JsonSchema, raw: unknown): Validat
 export class ToolRegistry {
   private readonly defs = new Map<string, ToolDef>();
   private readonly deferredNames = new Set<string>();
+  private readonly disabledNames = new Set<string>();
 
   register(def: ToolDef): this {
     if (this.defs.has(def.name)) throw new Error(`工具已注册: ${def.name}`);
@@ -57,17 +58,36 @@ export class ToolRegistry {
     return this;
   }
 
+  /** 动态切换常驻/长尾状态（用于设置热更新，如 web_search 开关）。 */
+  setDeferred(name: string, deferred: boolean): void {
+    if (!this.defs.has(name)) return;
+    if (deferred) this.deferredNames.add(name);
+    else this.deferredNames.delete(name);
+  }
+
+  /** 动态启用/禁用工具；禁用后不出现在工具表与搜索中，也无法执行。 */
+  setDisabled(name: string, disabled: boolean): void {
+    if (!this.defs.has(name)) return;
+    if (disabled) this.disabledNames.add(name);
+    else this.disabledNames.delete(name);
+  }
+
+  isDisabled(name: string): boolean {
+    return this.disabledNames.has(name);
+  }
+
   get(name: string): ToolDef | undefined {
+    if (this.disabledNames.has(name)) return undefined;
     return this.defs.get(name);
   }
 
   /** 按注册顺序输出，保证 prompt 前缀稳定（设计文档 5.3）。 */
   all(): ToolDef[] {
-    return [...this.defs.values()];
+    return [...this.defs.values()].filter((def) => !this.disabledNames.has(def.name));
   }
 
   isDeferred(name: string): boolean {
-    return this.deferredNames.has(name);
+    return this.deferredNames.has(name) && !this.disabledNames.has(name);
   }
 
   deferredTools(): ToolDef[] {
@@ -108,44 +128,111 @@ export class ToolRegistry {
   }
 
   validate(name: string, rawInput: unknown): ValidationResult {
-    const def = this.defs.get(name);
+    const def = this.get(name);
     if (!def) return { ok: false, error: `未知工具: ${name}` };
     return validateAgainstSchema(def.inputSchema, rawInput);
   }
 
   async execute(name: string, rawInput: unknown, ctx: ToolContext): Promise<ToolResult> {
-    const def = this.defs.get(name);
+    const def = this.get(name);
     const startedAt = Date.now();
+    const fail = (
+      summary: string,
+      error: { code: string; retryable: boolean; suggested_action?: string; context?: Record<string, unknown> },
+    ): ToolResult => ({
+      ok: false,
+      summary,
+      content: [],
+      retryable: error.retryable,
+      error,
+      metrics: { ms: Date.now() - startedAt, bytes: Buffer.byteLength(summary), truncated: false },
+    });
     if (!def) {
-      return {
-        ok: false,
-        summary: `未知工具: ${name}`,
-        content: [],
+      return fail(`未知工具: ${name}`, {
+        code: 'TOOL_NOT_FOUND',
         retryable: false,
-        metrics: { ms: Date.now() - startedAt, bytes: 0, truncated: false },
-      };
+        suggested_action: '检查工具名称，必要时调用 tool_search 激活长尾工具',
+        context: { tool: name },
+      });
     }
     const validation = validateAgainstSchema(def.inputSchema, rawInput);
     if (!validation.ok) {
-      return {
-        ok: false,
-        summary: validation.error,
-        content: [],
+      return fail(validation.error, {
+        code: 'TOOL_ARGUMENTS_INVALID',
         retryable: true,
-        metrics: { ms: Date.now() - startedAt, bytes: 0, truncated: false },
-      };
+        suggested_action: '按工具 schema 修正参数后重试',
+        context: { tool: name },
+      });
     }
+    const runCtx: ToolContext = { ...ctx, toolCallId: ctx.toolCallId ?? name };
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const externalSignal = ctx.signal;
+    const onExternalAbort = (): void => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    runCtx.signal = controller.signal;
+    const timeoutMs = def.timeoutMs > 0 ? def.timeoutMs : 0;
     try {
-      return await def.execute(validation.input, ctx);
+      const executions = def.execute(validation.input, runCtx);
+      if (timeoutMs <= 0) {
+        return await executions;
+      }
+      const timeout = new Promise<ToolResult>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          resolve(
+            fail(`工具 ${name} 执行超时（${timeoutMs}ms）`, {
+              code: 'TOOL_TIMEOUT',
+              retryable: true,
+              suggested_action: '缩小输入范围、拆分任务或稍后重试，不要原样重复同一调用',
+              context: { tool: name, timeoutMs },
+            }),
+          );
+        }, timeoutMs);
+      });
+      // 捕获超时后底层 Promise 的延迟拒绝，避免未处理拒绝导致进程告警。
+      const guarded = executions.catch((err: unknown) => {
+        throw err;
+      });
+      guarded.catch(() => undefined);
+      const result = await Promise.race([guarded, timeout]);
+      if (!result.ok && !result.error) {
+        return {
+          ...result,
+          retryable: result.retryable ?? false,
+          error: {
+            code: 'TOOL_FAILED',
+            retryable: result.retryable ?? false,
+            suggested_action: '查看 summary 说明，修正输入或换用其他工具',
+            context: { tool: name },
+          },
+        };
+      }
+      return result;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        summary: `工具执行失败: ${message}`,
-        content: [],
-        retryable: true,
-        metrics: { ms: Date.now() - startedAt, bytes: Buffer.byteLength(message), truncated: false },
-      };
+      if (timedOut) {
+        return fail(`工具 ${name} 执行超时（${timeoutMs}ms）`, {
+          code: 'TOOL_TIMEOUT',
+          retryable: true,
+          suggested_action: '缩小输入范围、拆分任务或稍后重试，不要原样重复同一调用',
+          context: { tool: name, timeoutMs },
+        });
+      }
+      return fail(`工具执行失败: ${message}`, {
+        code: 'TOOL_EXECUTION_ERROR',
+        retryable: !controller.signal.aborted,
+        suggested_action: '检查工具输入与运行环境后重试',
+        context: { tool: name, message },
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
 }

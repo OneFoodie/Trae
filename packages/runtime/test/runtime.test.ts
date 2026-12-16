@@ -4,8 +4,9 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MockModelProvider } from '@loom/gateway';
-import type { AnyLoomEvent, ModelMessage, ModelProvider } from '@loom/protocol';
+import { ModelRequestError, type AnyLoomEvent, type ModelMessage, type ModelProvider } from '@loom/protocol';
 import { AgentRuntime, type ApprovalRequest } from '../src/index.ts';
+import { ToolRegistry } from '@loom/tools';
 
 async function withRepo(fn: (root: string) => Promise<void>): Promise<void> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'loom-rt-'));
@@ -393,6 +394,67 @@ test('tool_search：长尾工具在激活后的下一轮进入模型工具表', 
   });
 });
 
+test('工具参数错误回传模型重试，不误判模型离线', async () => {
+  await withRepo(async (root) => {
+    let calls = 0;
+    const requests: ModelMessage[][] = [];
+    const provider: ModelProvider = {
+      name: 'tool-arg-test',
+      async *infer(req) {
+        calls++;
+        requests.push(req.messages.map((m) => ({ ...m })));
+        if (calls === 1) {
+          yield { type: 'text', delta: '尝试调用工具' };
+          throw new ModelRequestError('工具 read_file 的参数不是合法 JSON 对象', { kind: 'tool_arguments' });
+        }
+        yield { type: 'text', delta: '修正后完成' };
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const runtime = new AgentRuntime({ workspaceRoot: root, provider, maxSteps: 3 });
+    const result = await runtime.runTask('读取 src/demo.ts');
+    assert.equal(result.outcome, 'completed');
+    assert.equal(calls, 2);
+    assert.match(result.text, /修正后完成/);
+    assert.ok(
+      runtime.events.some(
+        (event) => event.type === 'error' && event.data.code === 'TOOL_ARGUMENTS_INVALID' && event.data.retryable === true,
+      ),
+    );
+    assert.ok(!runtime.events.some((event) => event.type === 'provider.status' && event.data.offline === true));
+    const secondRequest = requests[1] ?? [];
+    assert.ok(secondRequest.some((m) => m.role === 'system' && m.content.includes('[工具调用错误]')));
+    assert.ok(secondRequest.some((m) => m.role === 'assistant' && m.content.includes('尝试调用工具')));
+  });
+});
+
+test('手动压缩上下文 compactHistory：早期回合压缩为摘要并保留最近回合', async () => {
+  await withRepo(async (root) => {
+    const requests: ModelMessage[][] = [];
+    const provider: ModelProvider = {
+      name: 'compact-test',
+      async *infer(req) {
+        requests.push(req.messages.map((m) => ({ ...m })));
+        yield { type: 'text', delta: '收到' };
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const runtime = new AgentRuntime({ workspaceRoot: root, provider, maxSteps: 1 });
+    await runtime.runTask('第一轮任务');
+    await runtime.runTask('第二轮任务');
+    const budget = await runtime.compactHistory();
+    assert.equal(budget.compacted, true);
+    assert.ok(runtime.events.some((event) => event.type === 'budget.update' && event.data.compacted === true));
+    await runtime.runTask('第三轮任务');
+    const thirdRequest = requests[2] ?? [];
+    assert.ok(thirdRequest.some((m) => m.role === 'system' && m.content.includes('[历史摘要]')));
+    const userContents = thirdRequest.filter((m) => m.role === 'user').map((m) => m.content);
+    assert.ok(userContents.includes('第二轮任务'));
+    assert.ok(userContents.includes('第三轮任务'));
+    assert.ok(!userContents.includes('第一轮任务'));
+  });
+});
+
 test('Provider 状态：不可用时发出离线事件，恢复后发健康状态', async () => {
   await withRepo(async (root) => {
     let failing = true;
@@ -771,5 +833,175 @@ test('超步数、预中断与错误路径均可收敛', async () => {
     assert.equal(errorResult.outcome, 'error');
     assert.ok(errored.events.some((e) => e.type === 'error'));
     assert.equal(errored.currentState, 'idle');
+  });
+});
+
+test('F-11 工具超时与轮次预算返回结构化错误并回传模型', async () => {
+  await withRepo(async (root) => {
+    const registry = new ToolRegistry()
+      .register({
+        name: 'slow_probe',
+        title: '慢探测',
+        description: '模拟超时',
+        inputSchema: { type: 'object', properties: {} },
+        sideEffect: 'read',
+        parallelSafe: false,
+        approval: 'never',
+        timeoutMs: 20,
+        maxOutputBytes: 1024,
+        execute: () =>
+          new Promise((resolve) => {
+            setTimeout(
+              () =>
+                resolve({
+                  ok: true,
+                  summary: 'ok',
+                  content: [],
+                  metrics: { ms: 0, bytes: 0, truncated: false },
+                }),
+              200,
+            );
+          }),
+      })
+      .register({
+        name: 'step_a',
+        title: '步骤A',
+        description: '耗时步骤',
+        inputSchema: { type: 'object', properties: {} },
+        sideEffect: 'read',
+        parallelSafe: false,
+        approval: 'never',
+        timeoutMs: 1000,
+        maxOutputBytes: 1024,
+        execute: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return { ok: true, summary: 'a', content: [], metrics: { ms: 0, bytes: 0, truncated: false } };
+        },
+      })
+      .register({
+        name: 'step_b',
+        title: '步骤B',
+        description: '预算耗尽后不应执行',
+        inputSchema: { type: 'object', properties: {} },
+        sideEffect: 'read',
+        parallelSafe: false,
+        approval: 'never',
+        timeoutMs: 1000,
+        maxOutputBytes: 1024,
+        execute: async () => ({ ok: true, summary: 'b', content: [], metrics: { ms: 0, bytes: 0, truncated: false } }),
+      });
+    const seen: ModelMessage[][] = [];
+    let round = 0;
+    const provider: ModelProvider = {
+      name: 'capture',
+      async *infer(req) {
+        seen.push(req.messages.map((m) => ({ ...m })));
+        round++;
+        if (round === 1) {
+          yield { type: 'tool_use', call: { callId: 't1', tool: 'slow_probe', input: {} } };
+          yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1, outputTokens: 1 } };
+          return;
+        }
+        if (round === 2) {
+          yield { type: 'tool_use', call: { callId: 'a1', tool: 'step_a', input: {} } };
+          yield { type: 'tool_use', call: { callId: 'b1', tool: 'step_b', input: {} } };
+          yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1, outputTokens: 1 } };
+          return;
+        }
+        yield { type: 'text', delta: '完成' };
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const runtime = new AgentRuntime({ workspaceRoot: root, provider, registry, maxSteps: 4, toolRoundBudgetMs: 20 });
+    const result = await runtime.runTask('探测');
+    assert.equal(result.outcome, 'completed');
+    const timeoutEvent = runtime.events.find(
+      (event) => event.type === 'tool.result' && (event.data as { callId?: string }).callId === 't1',
+    );
+    assert.ok(timeoutEvent);
+    const timeoutData = timeoutEvent!.data as { ok: boolean; error?: { code: string; retryable: boolean } };
+    assert.equal(timeoutData.ok, false);
+    assert.equal(timeoutData.error?.code, 'TOOL_TIMEOUT');
+    assert.equal(timeoutData.error?.retryable, true);
+
+    const budgetEvent = runtime.events.find(
+      (event) => event.type === 'tool.result' && (event.data as { callId?: string }).callId === 'b1',
+    );
+    assert.ok(budgetEvent, '第二个串行工具应命中轮次预算');
+    const budgetData = budgetEvent!.data as { ok: boolean; error?: { code: string } };
+    assert.equal(budgetData.ok, false);
+    assert.equal(budgetData.error?.code, 'TOOL_BUDGET_EXCEEDED');
+
+    const toolMessages = seen[seen.length - 1]!.filter((m) => m.role === 'tool');
+    assert.ok(toolMessages.some((m) => m.content.includes('TOOL_TIMEOUT')));
+    assert.ok(toolMessages.some((m) => m.content.includes('TOOL_BUDGET_EXCEEDED')));
+  });
+});
+
+test('F-16 自动审批失败回退人工确认并发出 approval.fallback 提示', async () => {
+  await withRepo(async (root) => {
+    let round = 0;
+    const provider: ModelProvider = {
+      name: 'capture',
+      async *infer() {
+        round++;
+        if (round === 1) {
+          yield { type: 'tool_use', call: { callId: 'c1', tool: 'run_command', input: { command: 'whoami' } } };
+          yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1, outputTokens: 1 } };
+          return;
+        }
+        yield { type: 'text', delta: '完成' };
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const runtime = new AgentRuntime({
+      workspaceRoot: root,
+      provider,
+      maxSteps: 3,
+      getAccessMode: () => 'auto',
+      reviewApproval: async () => {
+        throw new Error('审核模型超时');
+      },
+      approval: async () => ({ approved: true }),
+    });
+    const result = await runtime.runTask('运行命令');
+    assert.equal(result.outcome, 'completed');
+    const fallback = runtime.events.find((event) => event.type === 'approval.fallback');
+    assert.ok(fallback, '自动审批失败应发出回退提示事件');
+    const fallbackData = fallback!.data as { reason: string; detail: string };
+    assert.equal(fallbackData.reason, 'review_error');
+    assert.match(fallbackData.detail, /审核模型超时/);
+    assert.ok(runtime.events.some((event) => event.type === 'approval.request'), '应回退为人工审批请求');
+  });
+});
+
+test('A-15 运行时在助手历史中保留推理内容并随下一轮发送', async () => {
+  await withRepo(async (root) => {
+    const seen: ModelMessage[][] = [];
+    let round = 0;
+    const provider: ModelProvider = {
+      name: 'reasoning-capture',
+      async *infer(req) {
+        seen.push(req.messages.map((message) => ({ ...message })));
+        round++;
+        if (round === 1) {
+          yield { type: 'thinking', delta: '先读取 demo.ts' };
+          yield { type: 'text', delta: '我来读取文件' };
+          yield { type: 'tool_use', call: { callId: 'r1', tool: 'read_file', input: { path: 'src/demo.ts' } } };
+          yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 1, outputTokens: 1 } };
+          return;
+        }
+        yield { type: 'text', delta: '读取完成' };
+        yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const runtime = new AgentRuntime({ workspaceRoot: root, provider, maxSteps: 3 });
+    const result = await runtime.runTask('读文件');
+    assert.equal(result.outcome, 'completed');
+    const secondMessages = seen[1] ?? [];
+    const assistant = secondMessages.find((message) => message.role === 'assistant' && message.toolCalls?.length);
+    assert.ok(assistant, '第二轮应包含带工具调用的助手历史');
+    assert.equal(assistant?.reasoning, '先读取 demo.ts');
+    assert.ok(assistant?.content.includes('我来读取文件'));
   });
 });

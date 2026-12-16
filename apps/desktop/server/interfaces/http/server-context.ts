@@ -1,6 +1,7 @@
 import type { ServerResponse } from 'node:http';
 import type {
   AnyLoomEvent,
+  ModelCapabilities,
   ModelProvider,
   ProviderStatus,
   SessionState,
@@ -18,6 +19,7 @@ import type { SessionRepository, TerminalPort } from '../../application/ports.ts
 import type { FsListing } from '../../domain/fs-browser.ts';
 import type { RecentWorkspace } from '../../domain/workspace-history.ts';
 import type { McpServerInfo, SkillInfo } from '../../domain/blocks.ts';
+import type { AttachmentInfo } from '../../domain/attachments.ts';
 
 export interface SessionSummaryDto {
   id: string;
@@ -26,6 +28,34 @@ export interface SessionSummaryDto {
   createdAt: number;
   updatedAt: number;
   workspaceRoot: string;
+  /** 该会话是否有任务正在后台运行。 */
+  busy: boolean;
+}
+
+export interface WorkspaceSymbolDto {
+  name: string;
+  path: string;
+  kind: string;
+  startLine: number;
+}
+
+export type TaskRunStatus = 'running' | 'completed' | 'error' | 'aborted' | 'stalled' | 'max_steps';
+
+export interface TaskStatusDto {
+  id: string;
+  sessionId: string;
+  status: TaskRunStatus;
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  outcome?: string;
+  error?: string;
+}
+
+export interface LaunchedTask {
+  taskId: string;
+  sessionId: string;
+  completion: Promise<RunTaskResult>;
 }
 
 export interface UiStateSnapshot {
@@ -46,6 +76,8 @@ export interface UiStateSnapshot {
   todo: readonly TodoItem[];
   busy: boolean;
   canResume: boolean;
+  /** 当前模型是否支持图片输入（vision 能力）。 */
+  vision: boolean;
   events: readonly AnyLoomEvent[];
 }
 
@@ -87,12 +119,33 @@ export interface UiHttpContext {
   listSkills(): Promise<SkillInfo[]>;
   readSkill(name: string): Promise<{ info: SkillInfo; content: string }>;
   listMcpServers(): McpServerInfo[];
+  /** 主动重连并探活全部 MCP 服务器，返回最新状态。 */
+  probeMcpServers(): Promise<McpServerInfo[]>;
+  /** F-20 模型能力探测：返回上下文/视觉/推理/并行工具等能力与降级建议。 */
+  getModelCapabilities(requestedModel?: string): {
+    model: string;
+    protocol: 'openai' | 'anthropic';
+    capabilities: ModelCapabilities;
+    degradations: string[];
+  };
+  /** 工作区文件全量列表（用于文件块 `@` / `/` 补全）。 */
+  listWorkspaceFiles(limit?: number): Promise<string[]>;
+  /** 工作区符号列表（用于 `#符号` 补全）。 */
+  listWorkspaceSymbols(limit?: number): Promise<WorkspaceSymbolDto[]>;
+  /** 保存图片附件（base64/dataUrl），返回附件元数据；失败抛错。 */
+  saveAttachment(input: unknown): Promise<AttachmentInfo>;
+  /** 读取图片附件内容（用于 GET /api/attachments/:id）。 */
+  readAttachment(id: string): Promise<{ info: AttachmentInfo; data: Buffer }>;
   /** 工作区文件操作（仅允许工作区内路径）。 */
   createEntry(input: string, kind: 'file' | 'dir'): Promise<{ path: string; kind: 'file' | 'dir' }>;
   renameEntry(input: string, newName: string): Promise<{ from: string; to: string }>;
   deleteEntry(input: string): Promise<{ path: string }>;
   revealEntry(input: string): Promise<{ path: string }>;
+  revealWorkspaceRoot(): Promise<{ path: string }>;
   isBusy(): boolean;
+  isSessionBusy(sessionId: string): boolean;
+  hasRunningTasks(): boolean;
+  disposeSessionRuntime(sessionId: string): Promise<void>;
   isSwitchingSession(): boolean;
   setSwitchingSession(value: boolean): void;
   snapshot(): UiStateSnapshot;
@@ -102,9 +155,26 @@ export interface UiHttpContext {
   broadcastEvent(event: unknown): void;
   activateSession(meta: SessionMeta): Promise<void>;
   auditLogPathFor(sessionId: string): string;
-  startTask(prompt: string, agentId?: string): Promise<RunTaskResult>;
-  resumeTask(): Promise<RunTaskResult>;
-  stopTask(): void;
+  startTask(
+    prompt: string,
+    agentId?: string,
+    structured?: { blocks?: unknown; segments?: unknown },
+  ): LaunchedTask;
+  resumeTask(): LaunchedTask;
+  /** F-15 会话级操作：编辑并重发指定用户消息（截断其后事件后重新执行）。 */
+  editAndResend(input: { seq: number; text: string; agentId?: string }): Promise<LaunchedTask>;
+  /** 重新生成最后一条用户消息对应的回复。 */
+  regenerateLast(): Promise<LaunchedTask>;
+  /** 重试最近失败的回合。 */
+  retryFailedTurn(): Promise<LaunchedTask>;
+  /** 从当前会话分支（可指定截止事件 seq）。 */
+  forkSession(input: { fromSeq?: number; title?: string }): Promise<{
+    session: SessionSummaryDto;
+    state: UiStateSnapshot;
+  }>;
+  stopTask(sessionId?: string): void;
+  listTasks(): TaskStatusDto[];
+  compactContext(): Promise<{ compacted: boolean; budget: import('@loom/protocol').BudgetSnapshot }>;
   getGovernanceReport(): Promise<GovernanceReport>;
   readGitStatus(): Promise<GitStatusResult>;
   readGitDiff(path: string, staged: boolean): Promise<GitDiffResult>;

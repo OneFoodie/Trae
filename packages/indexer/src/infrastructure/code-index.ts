@@ -200,6 +200,25 @@ export class CodeIndex {
     return this.orderByDependencies(selected, callees);
   }
 
+  /** 列出工作区已索引符号（用于 `#符号` 补全），按名称排序。 */
+  async listSymbols(
+    limit = 500,
+  ): Promise<Array<{ name: string; path: string; kind: string; startLine: number }>> {
+    await this.sync();
+    const names = new Set<string>();
+    const out: Array<{ name: string; path: string; kind: string; startLine: number }> = [];
+    const sortedFiles = [...this.files.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    for (const [filePath, file] of sortedFiles) {
+      for (const chunk of file.chunks) {
+        const name = chunk.symbol?.trim() ?? '';
+        if (!name || names.has(name) || !/^[A-Za-z_$][A-Za-z0-9_$.]*$/.test(name)) continue;
+        names.add(name);
+        out.push({ name, path: filePath, kind: chunk.kind, startLine: chunk.startLine });
+      }
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name)).slice(0, Math.max(1, limit));
+  }
+
   /** 被依赖者（callee）排在调用者（caller）之前。 */
   private orderByDependencies(
     selected: SearchResult[],

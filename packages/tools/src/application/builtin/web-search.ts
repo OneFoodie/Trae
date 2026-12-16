@@ -107,11 +107,14 @@ export const webSearchTool: ToolDef = {
     if (query.length === 0) throw new Error('query 不能为空');
     const rawLimit = input.limit === undefined ? 5 : Number(input.limit);
     const limit = Number.isInteger(rawLimit) ? Math.min(10, Math.max(1, rawLimit)) : 5;
-    const template = process.env.LOOM_WEB_SEARCH_ENDPOINT?.trim() || DEFAULT_ENDPOINT_TEMPLATE;
+    const template =
+      ctx.webSearch?.endpoint?.trim() ||
+      process.env.LOOM_WEB_SEARCH_ENDPOINT?.trim() ||
+      DEFAULT_ENDPOINT_TEMPLATE;
     const endpoint = template
       .replaceAll('{query}', encodeURIComponent(query))
       .replaceAll('{limit}', String(limit));
-    const allowlist = parseFetchAllowlist(process.env.LOOM_FETCH_ALLOWLIST);
+    const allowlist = parseFetchAllowlist(ctx.webSearch?.allowlist ?? process.env.LOOM_FETCH_ALLOWLIST);
     const target = validateFetchUrl(endpoint, allowlist);
     const fetchImpl = ctx.fetch ?? fetch;
     const timeoutSignal = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);

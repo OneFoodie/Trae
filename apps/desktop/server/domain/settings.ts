@@ -37,6 +37,31 @@ export const TEXT_FIELDS = [
 
 export type TextField = (typeof TEXT_FIELDS)[number];
 
+/** 可选扩展字符串配置（设置请求中可省略，省略时保留既有值）。 */
+export const OPTIONAL_TEXT_FIELDS = [
+  'webSearchEndpoint',
+  'fetchAllowlist',
+  'classifierModel',
+  'criticModel',
+  'explorerModel',
+] as const;
+export type OptionalTextField = (typeof OPTIONAL_TEXT_FIELDS)[number];
+/** F-20 角色模型配置（空字符串表示继承主模型/摘要模型）。 */
+export const ROLE_MODEL_FIELDS = ['classifierModel', 'criticModel', 'explorerModel'] as const;
+
+/** 费用与配额（0 表示未配置/不限）。 */
+export const NUMERIC_SETTINGS_FIELDS = [
+  'modelInputPricePerMillion',
+  'modelOutputPricePerMillion',
+  'quotaMaxTokens',
+  'quotaMaxToolCalls',
+  'quotaMaxDurationMs',
+  'approvalTimeoutMs',
+  'subagentMaxConcurrent',
+  'subagentMaxSteps',
+] as const;
+export type NumericSettingsField = (typeof NUMERIC_SETTINGS_FIELDS)[number];
+
 export interface McpServerEntry {
   name: string;
   transport?: 'stdio' | 'http';
@@ -56,6 +81,20 @@ export interface PersistedSettings {
   agents: AgentProfile[];
   defaultAgent: string;
   accessMode?: AccessMode;
+  webSearchEnabled?: boolean;
+  webSearchEndpoint?: string;
+  fetchAllowlist?: string;
+  classifierModel?: string;
+  criticModel?: string;
+  explorerModel?: string;
+  modelInputPricePerMillion?: number;
+  modelOutputPricePerMillion?: number;
+  quotaMaxTokens?: number;
+  quotaMaxToolCalls?: number;
+  quotaMaxDurationMs?: number;
+  approvalTimeoutMs?: number;
+  subagentMaxConcurrent?: number;
+  subagentMaxSteps?: number;
   modelBaseUrl: string;
   modelName: string;
   modelApiKey: string;
@@ -83,6 +122,20 @@ export interface EffectiveSettings {
   agents: AgentProfile[];
   defaultAgent: string;
   accessMode: AccessMode;
+  webSearchEnabled: boolean;
+  webSearchEndpoint: string;
+  fetchAllowlist: string;
+  classifierModel: string;
+  criticModel: string;
+  explorerModel: string;
+  modelInputPricePerMillion: number;
+  modelOutputPricePerMillion: number;
+  quotaMaxTokens: number;
+  quotaMaxToolCalls: number;
+  quotaMaxDurationMs: number;
+  approvalTimeoutMs: number;
+  subagentMaxConcurrent: number;
+  subagentMaxSteps: number;
   modelBaseUrl: string;
   modelName: string;
   modelApiKey: string;
@@ -115,6 +168,8 @@ export class SettingsValidationError extends Error {
 const MAX_TEXT_LENGTH = 512;
 const MAX_SHELL_LENGTH = 1024;
 const MAX_KEY_LENGTH = 4096;
+const MAX_OPTIONAL_TEXT_LENGTH = 1024;
+const MAX_NUMERIC_SETTING = 1e12;
 
 const URL_FIELDS = new Set<string>(['modelBaseUrl', 'summaryBaseUrl', 'embeddingBaseUrl']);
 const REQUIRED_FIELDS = new Set<string>(['modelBaseUrl', 'modelName', 'summaryBaseUrl', 'summaryModel']);
@@ -175,7 +230,21 @@ export function parseAgentProfiles(raw: unknown): AgentProfile[] {
     if (AGENT_INSTRUCTION_FORBIDDEN.test(instruction)) {
       throw new SettingsValidationError(`智能体 ${name} 的附加指令包含非法控制字符`);
     }
-    result.push({ id, name, description, instruction });
+    let model: string | undefined;
+    if (obj.model !== undefined) {
+      if (typeof obj.model !== 'string') {
+        throw new SettingsValidationError(`智能体 ${name} 的模型名必须是字符串`);
+      }
+      const trimmed = obj.model.trim();
+      if (trimmed.length > 128) {
+        throw new SettingsValidationError(`智能体 ${name} 的模型名不能超过 128 个字符`);
+      }
+      if (AGENT_INSTRUCTION_FORBIDDEN.test(trimmed)) {
+        throw new SettingsValidationError(`智能体 ${name} 的模型名包含非法控制字符`);
+      }
+      if (trimmed.length > 0) model = trimmed;
+    }
+    result.push({ id, name, description, instruction, ...(model ? { model } : {}) });
   }
   return result;
 }
@@ -294,6 +363,19 @@ export function parsePersistedSettings(parsed: unknown): PartialSettings {
     out.defaultAgent = obj.defaultAgent.trim();
   }
   if (isAccessMode(obj.accessMode)) out.accessMode = obj.accessMode;
+  if (typeof obj.webSearchEnabled === 'boolean') out.webSearchEnabled = obj.webSearchEnabled;
+  for (const field of OPTIONAL_TEXT_FIELDS) {
+    const value = obj[field];
+    if (typeof value === 'string' && value.length <= MAX_OPTIONAL_TEXT_LENGTH && !hasControlChar(value)) {
+      out[field] = value;
+    }
+  }
+  for (const field of NUMERIC_SETTINGS_FIELDS) {
+    const value = obj[field];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_NUMERIC_SETTING) {
+      out[field] = value;
+    }
+  }
   for (const field of TEXT_FIELDS) {
     const value = obj[field];
     if (typeof value === 'string' && value.length <= maxLengthFor(field) && !hasControlChar(value)) {
@@ -407,6 +489,34 @@ export function resolveSettings(
     : isAccessMode(env.LOOM_ACCESS_MODE)
       ? env.LOOM_ACCESS_MODE
       : DEFAULTS.accessMode;
+  const webSearchEnabled =
+    typeof persisted.webSearchEnabled === 'boolean'
+      ? persisted.webSearchEnabled
+      : !/^(0|false|off)$/i.test((env.LOOM_WEB_SEARCH_ENABLED ?? '').trim());
+  const webSearchEndpoint =
+    typeof persisted.webSearchEndpoint === 'string'
+      ? persisted.webSearchEndpoint
+      : nonEmpty(env.LOOM_WEB_SEARCH_ENDPOINT) ?? '';
+  const fetchAllowlist =
+    typeof persisted.fetchAllowlist === 'string'
+      ? persisted.fetchAllowlist
+      : nonEmpty(env.LOOM_FETCH_ALLOWLIST) ?? '';
+  const classifierModel =
+    typeof persisted.classifierModel === 'string'
+      ? persisted.classifierModel
+      : nonEmpty(env.LOOM_CLASSIFIER_MODEL) ?? '';
+  const criticModel =
+    typeof persisted.criticModel === 'string'
+      ? persisted.criticModel
+      : nonEmpty(env.LOOM_CRITIC_MODEL) ?? '';
+  const explorerModel =
+    typeof persisted.explorerModel === 'string'
+      ? persisted.explorerModel
+      : nonEmpty(env.LOOM_EXPLORER_MODEL) ?? '';
+  const numericValue = (field: NumericSettingsField): number => {
+    const value = persisted[field];
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+  };
 
   return {
     provider,
@@ -415,6 +525,27 @@ export function resolveSettings(
     agents,
     defaultAgent,
     accessMode,
+    webSearchEnabled,
+    webSearchEndpoint,
+    fetchAllowlist,
+    classifierModel,
+    criticModel,
+    explorerModel,
+    modelInputPricePerMillion: numericValue('modelInputPricePerMillion'),
+    modelOutputPricePerMillion: numericValue('modelOutputPricePerMillion'),
+    quotaMaxTokens: numericValue('quotaMaxTokens'),
+    quotaMaxToolCalls: numericValue('quotaMaxToolCalls'),
+    quotaMaxDurationMs: numericValue('quotaMaxDurationMs'),
+    approvalTimeoutMs:
+      numericValue('approvalTimeoutMs') >= 1000 ? numericValue('approvalTimeoutMs') : 120_000,
+    subagentMaxConcurrent:
+      numericValue('subagentMaxConcurrent') > 0
+        ? Math.min(16, Math.floor(numericValue('subagentMaxConcurrent')))
+        : 2,
+    subagentMaxSteps:
+      numericValue('subagentMaxSteps') > 0
+        ? Math.min(12, Math.floor(numericValue('subagentMaxSteps')))
+        : 6,
     modelBaseUrl,
     modelName,
     modelApiKey,
@@ -505,6 +636,22 @@ export interface ValidatedSettingsUpdate {
   defaultAgent?: string;
   /** 未提供时保留既有访问权限模式。 */
   accessMode?: AccessMode;
+  /** 未提供时保留既有 Web 搜索开关与配置。 */
+  webSearchEnabled?: boolean;
+  webSearchEndpoint?: string;
+  fetchAllowlist?: string;
+  classifierModel?: string;
+  criticModel?: string;
+  explorerModel?: string;
+  /** 未提供时保留既有费用与配额配置。 */
+  modelInputPricePerMillion?: number;
+  modelOutputPricePerMillion?: number;
+  quotaMaxTokens?: number;
+  quotaMaxToolCalls?: number;
+  quotaMaxDurationMs?: number;
+  approvalTimeoutMs?: number;
+  subagentMaxConcurrent?: number;
+  subagentMaxSteps?: number;
 }
 
 /** 纯函数：校验设置保存请求（文本字段、密钥、清除列表、MCP 配置）。 */
@@ -569,6 +716,74 @@ export function validateSettingsPayload(raw: unknown): ValidatedSettingsUpdate {
     accessMode = body.accessMode;
   }
 
+  let webSearchEnabled: boolean | undefined;
+  if (body.webSearchEnabled !== undefined) {
+    if (typeof body.webSearchEnabled !== 'boolean') {
+      throw new SettingsValidationError('webSearchEnabled 必须是布尔值');
+    }
+    webSearchEnabled = body.webSearchEnabled;
+  }
+
+  let webSearchEndpoint: string | undefined;
+  if (body.webSearchEndpoint !== undefined) {
+    if (typeof body.webSearchEndpoint !== 'string') {
+      throw new SettingsValidationError('字段 webSearchEndpoint 必须是字符串');
+    }
+    const trimmed = body.webSearchEndpoint.trim();
+    if (trimmed.length > MAX_OPTIONAL_TEXT_LENGTH) {
+      throw new SettingsValidationError('字段 webSearchEndpoint 超过长度上限');
+    }
+    if (hasControlChar(trimmed)) {
+      throw new SettingsValidationError('字段 webSearchEndpoint 包含非法控制字符');
+    }
+    if (trimmed.length > 0) {
+      const probe = trimmed.replaceAll('{query}', 'test').replaceAll('{limit}', '5');
+      validateUrlValue('字段 webSearchEndpoint', probe);
+    }
+    webSearchEndpoint = trimmed;
+  }
+
+  let fetchAllowlist: string | undefined;
+  if (body.fetchAllowlist !== undefined) {
+    if (typeof body.fetchAllowlist !== 'string') {
+      throw new SettingsValidationError('字段 fetchAllowlist 必须是字符串');
+    }
+    const trimmed = body.fetchAllowlist.trim();
+    if (trimmed.length > MAX_OPTIONAL_TEXT_LENGTH) {
+      throw new SettingsValidationError('字段 fetchAllowlist 超过长度上限');
+    }
+    if (hasControlChar(trimmed)) {
+      throw new SettingsValidationError('字段 fetchAllowlist 包含非法控制字符');
+    }
+    fetchAllowlist = trimmed;
+  }
+
+  const roleModels: Partial<Record<(typeof ROLE_MODEL_FIELDS)[number], string>> = {};
+  for (const field of ROLE_MODEL_FIELDS) {
+    if (body[field] === undefined) continue;
+    if (typeof body[field] !== 'string') {
+      throw new SettingsValidationError(`字段 ${field} 必须是字符串`);
+    }
+    const trimmed = (body[field] as string).trim();
+    if (trimmed.length > MAX_TEXT_LENGTH) {
+      throw new SettingsValidationError(`字段 ${field} 超过长度上限`);
+    }
+    if (hasControlChar(trimmed)) {
+      throw new SettingsValidationError(`字段 ${field} 包含非法控制字符`);
+    }
+    roleModels[field] = trimmed;
+  }
+
+  const numeric: Partial<Record<NumericSettingsField, number>> = {};
+  for (const field of NUMERIC_SETTINGS_FIELDS) {
+    if (body[field] === undefined) continue;
+    const value = body[field];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_NUMERIC_SETTING) {
+      throw new SettingsValidationError(`字段 ${field} 必须是非负数字`);
+    }
+    numeric[field] = value;
+  }
+
   return {
     textValues,
     clearKeys,
@@ -577,6 +792,11 @@ export function validateSettingsPayload(raw: unknown): ValidatedSettingsUpdate {
     ...(agents !== undefined ? { agents } : {}),
     ...(defaultAgent !== undefined ? { defaultAgent } : {}),
     ...(accessMode !== undefined ? { accessMode } : {}),
+    ...(webSearchEnabled !== undefined ? { webSearchEnabled } : {}),
+    ...(webSearchEndpoint !== undefined ? { webSearchEndpoint } : {}),
+    ...(fetchAllowlist !== undefined ? { fetchAllowlist } : {}),
+    ...roleModels,
+    ...numeric,
   };
 }
 
@@ -603,6 +823,16 @@ export function mergeSettingsUpdate(
     merged.defaultAgent = update.defaultAgent;
   }
   if (update.accessMode !== undefined) merged.accessMode = update.accessMode;
+  if (update.webSearchEnabled !== undefined) merged.webSearchEnabled = update.webSearchEnabled;
+  if (update.webSearchEndpoint !== undefined) merged.webSearchEndpoint = update.webSearchEndpoint;
+  if (update.fetchAllowlist !== undefined) merged.fetchAllowlist = update.fetchAllowlist;
+  for (const field of ROLE_MODEL_FIELDS) {
+    if (update[field] !== undefined) merged[field] = update[field];
+  }
+  for (const field of NUMERIC_SETTINGS_FIELDS) {
+    const value = update[field];
+    if (value !== undefined) merged[field] = value;
+  }
   for (const key of update.clearKeys) delete merged[key];
   for (const key of KEY_FIELDS) {
     const value = update.newKeys[key];

@@ -3,6 +3,14 @@ import { isValidHunkPayload } from '../../../domain/edit-review.ts';
 import { readJsonBody, sendJson } from '../http-utils.ts';
 import type { UiHttpContext } from '../server-context.ts';
 
+const readOptionalJsonBody = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+  try {
+    return await readJsonBody(req);
+  } catch {
+    return {};
+  }
+};
+
 /** 任务执行、审批、提问与编辑审阅控制类 HTTP 路由。 */
 export async function handleTaskRoutes(
   req: IncomingMessage,
@@ -23,13 +31,45 @@ export async function handleTaskRoutes(
     }
     const body = await readJsonBody(req);
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-    if (prompt.length === 0) {
+    const hasSegments = Array.isArray(body.segments) && body.segments.length > 0;
+    if (prompt.length === 0 && !hasSegments) {
       sendJson(res, 400, { error: 'prompt 不能为空' });
       return true;
     }
     const agentId = typeof body.agentId === 'string' ? body.agentId : undefined;
-    const result = await ctx.startTask(prompt, agentId);
-    sendJson(res, 200, result);
+    let launched;
+    try {
+      launched = ctx.startTask(prompt, agentId, {
+        ...(body.blocks !== undefined ? { blocks: body.blocks } : {}),
+        ...(body.segments !== undefined ? { segments: body.segments } : {}),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/已有任务在运行/.test(message)) {
+        sendJson(res, 409, { error: message });
+        return true;
+      }
+      if (/不能为空/.test(message)) {
+        sendJson(res, 400, { error: message });
+        return true;
+      }
+      throw err;
+    }
+    if (body.wait === true) {
+      const result = await launched.completion;
+      sendJson(res, 200, result);
+    } else {
+      sendJson(res, 202, {
+        ok: true,
+        taskId: launched.taskId,
+        sessionId: launched.sessionId,
+        status: 'running',
+      });
+    }
+    return true;
+  }
+  if (req.method === 'GET' && pathname === '/api/tasks') {
+    sendJson(res, 200, { tasks: ctx.listTasks() });
     return true;
   }
   if (req.method === 'POST' && pathname === '/api/resume') {
@@ -41,13 +81,46 @@ export async function handleTaskRoutes(
       sendJson(res, 409, { error: '会话切换中，请稍候' });
       return true;
     }
-    const result = await ctx.resumeTask();
-    sendJson(res, 200, result);
+    const body = await readOptionalJsonBody(req);
+    let launched;
+    try {
+      launched = ctx.resumeTask();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/已有任务在运行/.test(message)) {
+        sendJson(res, 409, { error: message });
+        return true;
+      }
+      throw err;
+    }
+    if (body.wait === true) {
+      const result = await launched.completion;
+      sendJson(res, 200, result);
+    } else {
+      sendJson(res, 202, {
+        ok: true,
+        taskId: launched.taskId,
+        sessionId: launched.sessionId,
+        status: 'running',
+      });
+    }
     return true;
   }
   if (req.method === 'POST' && pathname === '/api/stop') {
-    ctx.stopTask();
+    const body = await readOptionalJsonBody(req);
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
+    ctx.stopTask(sessionId);
     sendJson(res, 200, { ok: true });
+    return true;
+  }
+  if (req.method === 'POST' && pathname === '/api/compact') {
+    try {
+      const result = await ctx.compactContext();
+      sendJson(res, 200, { ok: true, ...result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, /运行中/.test(message) ? 409 : 500, { error: message });
+    }
     return true;
   }
   if (req.method === 'POST' && pathname === '/api/provider/retry') {

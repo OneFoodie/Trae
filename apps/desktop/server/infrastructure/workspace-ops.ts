@@ -95,24 +95,49 @@ export async function deleteEntry(root: string, input: string): Promise<{ path: 
   return { path: rel };
 }
 
+function spawnExternal(command: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(new WorkspaceOpError(`无法打开系统资源管理器: ${err.message}`, 500));
+    });
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+async function openSystemExplorer(target: string, select: boolean): Promise<void> {
+  const platform = process.platform;
+  if (platform === 'win32') {
+    // explorer.exe 需要 /select, 后紧跟目标路径；兼容含空格路径使用独立参数传递。
+    const args = select ? ['/select,', target] : [target];
+    await spawnExternal('explorer.exe', args);
+    return;
+  }
+  if (platform === 'darwin') {
+    await spawnExternal('open', select ? ['-R', target] : [target]);
+    return;
+  }
+  await spawnExternal('xdg-open', [select ? path.dirname(target) : target]);
+}
+
 export async function revealEntry(root: string, input: string): Promise<{ path: string }> {
   const { ws, rel } = normalizeWorkspaceRel(root, input);
   const existing = await ws.resolveExisting(rel);
-  const platform = process.platform;
-  let command: string;
-  let args: string[];
-  if (platform === 'win32') {
-    command = 'explorer.exe';
-    args = [`/select,${existing}`];
-  } else if (platform === 'darwin') {
-    command = 'open';
-    args = ['-R', existing];
-  } else {
-    command = 'xdg-open';
-    args = [path.dirname(existing)];
-  }
-  const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: false });
-  child.on('error', () => undefined);
-  child.unref();
+  await openSystemExplorer(existing, true);
   return { path: rel };
+}
+
+/** 在系统文件资源管理器中打开工作区根目录。 */
+export async function revealWorkspaceRoot(root: string): Promise<{ path: string }> {
+  const resolved = path.resolve(root);
+  await openSystemExplorer(resolved, false);
+  return { path: resolved };
 }

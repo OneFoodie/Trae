@@ -1,12 +1,15 @@
-import type {
-  ModelCapabilities,
-  ModelMessage,
-  ModelProvider,
-  ModelRequest,
-  ModelStreamEvent,
-  ModelToolSpec,
-  ToolCall,
-  Usage,
+import {
+  classifyModelError,
+  ModelRequestError,
+  modelErrorKindForStatus,
+  type ModelCapabilities,
+  type ModelMessage,
+  type ModelProvider,
+  type ModelRequest,
+  type ModelStreamEvent,
+  type ModelToolSpec,
+  type ToolCall,
+  type Usage,
 } from '@loom/protocol';
 import { resolveModelCapabilities } from '../domain/capabilities.ts';
 import { assertEgressAllowed, parseEgressAllowlist } from '../domain/egress.ts';
@@ -47,16 +50,35 @@ interface OpenAiStreamChunk {
 }
 
 function toOpenAiMessage(msg: ModelMessage): Record<string, unknown> {
-  if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+  if (msg.role === 'user' && msg.images && msg.images.length > 0) {
     return {
+      role: 'user',
+      content: [
+        ...(msg.content.length > 0 ? [{ type: 'text', text: msg.content }] : []),
+        ...msg.images.map((image) => ({
+          type: 'image_url',
+          image_url: { url: `data:${image.mimeType};base64,${image.dataBase64}` },
+        })),
+      ],
+    };
+  }
+  if (msg.role === 'assistant') {
+    const out: Record<string, unknown> = {
       role: 'assistant',
-      content: msg.content.length > 0 ? msg.content : null,
-      tool_calls: msg.toolCalls.map((call) => ({
+      content: msg.content.length > 0 ? msg.content : msg.toolCalls?.length ? null : msg.content,
+    };
+    if (msg.reasoning && msg.reasoning.length > 0) {
+      // A-15：推理模型（如 DeepSeek reasoning）在多轮工具调用中需要回传 reasoning_content。
+      out.reasoning_content = msg.reasoning;
+    }
+    if (msg.toolCalls && msg.toolCalls.length > 0) {
+      out.tool_calls = msg.toolCalls.map((call) => ({
         id: call.callId,
         type: 'function',
         function: { name: call.tool, arguments: JSON.stringify(call.input) },
-      })),
-    };
+      }));
+    }
+    return out;
   }
   if (msg.role === 'tool') {
     return { role: 'tool', tool_call_id: msg.toolCallId, content: msg.content };
@@ -124,7 +146,9 @@ function assembleToolCalls(
     if (item.arguments.trim().length > 0) {
       const parsed = tryParseJsonWithRepair(item.arguments);
       if (!parsed.ok || parsed.value === null || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
-        throw new Error(`工具 ${item.name} 的参数不是合法 JSON 对象`);
+        throw new ModelRequestError(`工具 ${item.name} 的参数不是合法 JSON 对象`, {
+          kind: 'tool_arguments',
+        });
       }
       input = parsed.value as Record<string, unknown>;
     }
@@ -163,35 +187,55 @@ export class OpenAiCompatibleProvider implements ModelProvider {
     const safeMessages = this.redactSecrets ? redactMessages(req.messages, redactor) : req.messages;
     const timeoutSignal = AbortSignal.timeout(this.config.timeoutMs);
     const signal = req.signal ? AbortSignal.any([req.signal, timeoutSignal]) : timeoutSignal;
-    const response = await fetchWithRetry(
-      fetchImpl,
-      `${this.config.baseUrl}/chat/completions`,
-      {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${this.config.apiKey}`,
+    let response: Response;
+    try {
+      response = await fetchWithRetry(
+        fetchImpl,
+        `${this.config.baseUrl}/chat/completions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${this.config.apiKey}`,
+          },
+          body: JSON.stringify({
+            model: this.config.model,
+            stream: true,
+            stream_options: { include_usage: true },
+            messages: safeMessages.map(toOpenAiMessage),
+            tools: toOpenAiTools(req.tools),
+          }),
+          signal,
         },
-        body: JSON.stringify({
-          model: this.config.model,
-          stream: true,
-          stream_options: { include_usage: true },
-          messages: safeMessages.map(toOpenAiMessage),
-          tools: toOpenAiTools(req.tools),
-        }),
-        signal,
-      },
-      {
-        ...(this.config.maxRetries !== undefined ? { maxRetries: this.config.maxRetries } : {}),
-        ...(this.config.retryDelayMs !== undefined ? { retryDelayMs: this.config.retryDelayMs } : {}),
-      },
-    );
-    if (!response.ok || !response.body) {
-      if (response.body) await response.body.cancel().catch(() => undefined);
+        {
+          ...(this.config.maxRetries !== undefined ? { maxRetries: this.config.maxRetries } : {}),
+          ...(this.config.retryDelayMs !== undefined ? { retryDelayMs: this.config.retryDelayMs } : {}),
+        },
+      );
+    } catch (err) {
+      if (err instanceof ModelRequestError) throw err;
+      const info = classifyModelError(err);
+      throw new ModelRequestError(info.message, {
+        kind: info.kind,
+        retryable: info.retryable,
+        ...(info.status !== undefined ? { status: info.status } : {}),
+      });
+    }
+    if (!response.ok) {
       const requestId = response.headers.get('x-request-id');
       const suffix = requestId ? ` (request-id: ${requestId})` : '';
       const statusText = response.statusText ? ` ${response.statusText}` : '';
-      throw new Error(`模型请求失败: HTTP ${response.status}${statusText}${suffix}`);
+      const bodyText = await response.text().catch(() => '');
+      const kind = /content[ -]?policy|safety|敏感内容|内容安全/i.test(bodyText)
+        ? 'content_policy'
+        : modelErrorKindForStatus(response.status);
+      throw new ModelRequestError(`模型请求失败: HTTP ${response.status}${statusText}${suffix}`, {
+        kind,
+        status: response.status,
+      });
+    }
+    if (!response.body) {
+      throw new ModelRequestError('模型响应缺少响应体', { kind: 'server' });
     }
 
     const reader = response.body.getReader();

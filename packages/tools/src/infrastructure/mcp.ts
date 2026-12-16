@@ -104,7 +104,7 @@ export class McpClient {
   private buffer = '';
   private closed = false;
 
-  constructor(readonly name: string, config: McpServerConfig, private readonly timeoutMs = 10_000) {
+  constructor(readonly name: string, config: McpServerConfig, private readonly timeoutMs = config.timeoutMs ?? 10_000) {
     if (!config.command) throw new Error(`MCP stdio 服务器 ${name} 缺少 command`);
     const env: NodeJS.ProcessEnv = { ...process.env, ...(config.env ?? {}) };
     this.child = spawn(config.command, config.args ?? [], {
@@ -378,36 +378,136 @@ export class McpHttpClient {
 export type McpClientLike = McpClient | McpHttpClient;
 
 /** 管理多个 MCP 服务器：发现工具目录、按查询匹配并代理工具调用。 */
+export type McpServerState = 'idle' | 'connecting' | 'connected' | 'failed';
+
+export interface McpServerStatus {
+  name: string;
+  transport: McpTransport;
+  connected: boolean;
+  tools: number;
+  state?: McpServerState;
+  error?: string;
+}
+
 export class McpManager {
   private readonly clients = new Map<string, McpClientLike>();
   private catalog: McpToolInfo[] = [];
   private connected = false;
+  private connectPromise: Promise<void> | undefined;
+  private readonly statuses = new Map<string, McpServerStatus>();
 
-  constructor(private readonly configs: McpServerConfig[]) {}
+  constructor(private readonly configs: McpServerConfig[]) {
+    for (const config of configs) {
+      const transport: McpTransport =
+        config.transport === 'http' || (!config.command && !!config.url) ? 'http' : 'stdio';
+      this.statuses.set(config.name, {
+        name: config.name,
+        transport,
+        connected: false,
+        tools: 0,
+        state: 'idle',
+      });
+    }
+  }
 
   async connect(): Promise<void> {
+    if (this.connectPromise) return this.connectPromise;
     if (this.connected) return;
     this.connected = true;
+    this.connectPromise = this.runConnect();
+    try {
+      await this.connectPromise;
+    } finally {
+      this.connectPromise = undefined;
+    }
+  }
+
+  private async runConnect(): Promise<void> {
     for (const config of this.configs) {
+      const transport: McpTransport =
+        config.transport === 'http' || (!config.command && !!config.url) ? 'http' : 'stdio';
+      this.statuses.set(config.name, {
+        name: config.name,
+        transport,
+        connected: false,
+        tools: 0,
+        state: 'connecting',
+      });
       try {
+        const timeoutMs = config.timeoutMs ?? 10_000;
         const client =
-          config.transport === 'http' || (!config.command && !!config.url)
+          transport === 'http'
             ? new McpHttpClient(config.name, config)
-            : new McpClient(config.name, config);
+            : new McpClient(config.name, config, timeoutMs);
         this.clients.set(config.name, client);
         await client.initialize();
         const tools = await client.listTools();
         this.catalog.push(...tools);
+        this.statuses.set(config.name, {
+          name: config.name,
+          transport,
+          connected: true,
+          tools: tools.length,
+          state: 'connected',
+        });
       } catch (err) {
-        console.error(
-          `[loom][mcp:${config.name}] 初始化失败:`,
-          err instanceof Error ? err.message : String(err),
-        );
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(`[loom][mcp:${config.name}] 初始化失败:`, message);
         const client = this.clients.get(config.name);
         client?.close();
         this.clients.delete(config.name);
+        this.statuses.set(config.name, {
+          name: config.name,
+          transport,
+          connected: false,
+          tools: 0,
+          state: 'failed',
+          error: message,
+        });
       }
     }
+  }
+
+  /** 重新探活所有 MCP 服务器（关闭旧连接后按最新配置重连）。 */
+  async reconnect(): Promise<void> {
+    if (this.connectPromise) {
+      try {
+        await this.connectPromise;
+      } catch {
+        // 忽略上一次连接失败，继续按最新状态重连。
+      }
+    }
+    for (const client of this.clients.values()) client.close();
+    this.clients.clear();
+    this.catalog = [];
+    this.connected = false;
+    for (const config of this.configs) {
+      const transport: McpTransport =
+        config.transport === 'http' || (!config.command && !!config.url) ? 'http' : 'stdio';
+      this.statuses.set(config.name, {
+        name: config.name,
+        transport,
+        connected: false,
+        tools: 0,
+        state: 'idle',
+      });
+    }
+    await this.connect();
+  }
+
+  /** 各服务器连接状态（按配置顺序），供界面展示健康度。 */
+  getStatuses(): McpServerStatus[] {
+    return this.configs.map(
+      (config) =>
+        this.statuses.get(config.name) ?? {
+          name: config.name,
+          transport:
+            config.transport === 'http' || (!config.command && !!config.url) ? 'http' : 'stdio',
+          connected: false,
+          tools: 0,
+          state: 'idle',
+        },
+    );
   }
 
   listTools(): McpToolInfo[] {

@@ -1,4 +1,4 @@
-import type { ToolResult, Usage } from '@loom/protocol';
+import type { ModelImagePart, ToolResult, Usage } from '@loom/protocol';
 import type { ContextReference } from '@loom/context';
 
 export interface ProcessedToolResult {
@@ -61,6 +61,8 @@ export interface RunTaskOptions {
   references?: readonly ContextReference[];
   /** Classifier 判定是否启用 S3 自动检索（未设置时使用实例默认值）。 */
   retrieval?: boolean;
+  /** 当前用户消息附带的多模态图片（仅当模型支持视觉时由上层传入）。 */
+  images?: readonly ModelImagePart[];
 }
 
 export type RunOutcome = 'completed' | 'max_steps' | 'aborted' | 'error' | 'stalled';
