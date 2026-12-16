@@ -158,9 +158,25 @@ export interface EventMap {
   'approval.request': { callId: string; command: string; reason: string };
   /** 自动审批不可用或失败，已回退人工确认（F-16）。 */
   'approval.fallback': { callId?: string; reason: string; detail: string };
-  /** F-21 子代理轨迹事件：开始、工具调用、结束与结果汇总/冲突。 */
+  /** F-21 子代理轨迹事件：开始、思考、工具调用、结束与结果汇总/冲突。 */
   'subagent.start': { id: string; kind: string; task: string; maxSteps: number };
-  'subagent.tool': { id: string; tool: string; ok: boolean; summary: string };
+  'subagent.thinking': { id: string; kind: string; delta: string };
+  'subagent.tool.start': {
+    id: string;
+    kind: string;
+    callId: string;
+    tool: string;
+    input: Record<string, unknown>;
+  };
+  'subagent.tool': {
+    id: string;
+    kind?: string;
+    callId?: string;
+    tool: string;
+    ok: boolean;
+    summary: string;
+    input?: Record<string, unknown>;
+  };
   'subagent.finished': {
     id: string;
     kind: string;

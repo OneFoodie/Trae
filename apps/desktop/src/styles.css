@@ -228,6 +228,7 @@ button {
   border: none;
   padding: 0;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 button:disabled { opacity: .42; cursor: not-allowed; }
@@ -415,6 +416,29 @@ kbd {
 
 /* ── Workspace & activity bar ──────────────────────────── */
 .workspace { display: flex; flex: 1 1 auto; min-height: 0; min-width: 0; overflow: hidden; }
+/* 侧边栏与对话面板之间的拖拽分隔条 */
+.panel-resizer {
+  position: relative;
+  flex: 0 0 5px;
+  width: 5px;
+  margin: 0 -2px;
+  cursor: col-resize;
+  background: transparent;
+  touch-action: none;
+  z-index: 6;
+}
+.panel-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+  transition: background .12s ease;
+}
+.panel-resizer:hover::after,
+.panel-resizer.dragging::after { background: var(--accent); }
 .activitybar {
   width: 44px;
   flex: 0 0 44px;
@@ -475,7 +499,8 @@ kbd {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  min-width: 0;
+  min-width: 190px;
+  max-width: 560px;
 }
 .sidebar-head {
   height: 34px;
@@ -926,7 +951,7 @@ kbd {
 /* ── Main / Editor ─────────────────────────────────────── */
 .main {
   flex: 1;
-  min-width: 0;
+  min-width: 300px;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -1019,11 +1044,11 @@ kbd {
 .crumb { display: inline-flex; align-items: center; gap: 3px; color: var(--text-2); }
 .editor-actions { display: flex; align-items: center; gap: 7px; flex: none; }
 
-/* 输入框上方修改记录：紧凑文件行（文件名 + 路径 + 增删统计），超出滚动、点击跳转 */
+/* 输入框上方文件变更审阅面板（参考 Trae）：文件图标 + 文件名 + 路径 + 增删统计 + 底部全部保留 */
 .change-combo {
-  margin: 0 2px 6px;
+  margin: 0 2px 8px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 10px;
   background: #10141d;
   overflow: hidden;
 }
@@ -1031,46 +1056,34 @@ kbd {
 .change-combo-trigger {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
-  min-height: 26px;
-  padding: 0 8px;
+  min-height: 34px;
+  padding: 0 10px;
   color: var(--text-2);
-  font-size: 10.5px;
+  font-size: 11.5px;
   text-align: left;
   transition: background .12s, color .12s;
 }
 .change-combo-trigger:hover { background: rgba(255,255,255,.04); color: var(--text); }
 .change-combo-trigger > svg:first-child { color: var(--accent-2); flex: none; }
-.change-combo-title { font-weight: 600; color: #cdd6e8; flex: none; }
-.change-combo-count {
-  flex: none;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: 99px;
-  background: rgba(93,124,255,.18);
-  color: #aebfff;
-  font-family: var(--mono);
-  font-size: 9px;
-  line-height: 15px;
-  text-align: center;
-}
+.change-combo-title { font-weight: 600; color: #dbe3f3; flex: none; }
 .change-combo-totals {
   display: inline-flex;
-  gap: 4px;
-  flex: 1;
+  gap: 5px;
+  margin-left: auto;
+  flex: none;
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 10px;
 }
 .change-combo-totals .add { color: var(--green); }
 .change-combo-totals .del { color: var(--red); }
 .change-combo-chevron { flex: none; color: var(--text-3); transition: transform .16s ease; }
 .change-combo.open .change-combo-chevron { transform: rotate(180deg); }
 .change-combo-panel {
-  max-height: 150px;
+  max-height: 196px;
   overflow-y: auto;
-  padding: 3px;
+  padding: 2px 4px 4px;
   border-top: 1px solid var(--line-soft);
   scrollbar-width: thin;
 }
@@ -1078,22 +1091,23 @@ kbd {
   display: flex;
   align-items: center;
   width: 100%;
-  height: 24px;
+  height: 28px;
   padding-right: 2px;
-  border-radius: 5px;
+  border-radius: 6px;
   transition: background .12s;
 }
 .change-combo-row:hover { background: rgba(93,124,255,.12); }
 .change-combo-row-main {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   flex: 1;
   min-width: 0;
   height: 100%;
-  padding: 0 4px 0 7px;
+  padding: 0 4px 0 6px;
   text-align: left;
 }
+.change-combo-icon { width: 17px; height: 16px; flex: 0 0 17px; font-size: 8px; }
 .change-combo-more {
   display: grid;
   place-items: center;
@@ -1110,12 +1124,13 @@ kbd {
 .change-combo-more:hover { background: rgba(255,255,255,.08); color: var(--text); }
 .change-combo-file {
   flex: none;
-  max-width: 46%;
+  max-width: 48%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #d5deee;
-  font-size: 11px;
+  color: #dbe3f3;
+  font-size: 11.5px;
+  font-weight: 500;
 }
 .change-combo-path {
   flex: 1;
@@ -1125,7 +1140,7 @@ kbd {
   white-space: nowrap;
   color: var(--text-3);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 10px;
 }
 .change-combo-stats {
   display: inline-flex;
@@ -1137,6 +1152,35 @@ kbd {
 }
 .change-combo-stats .add { color: var(--green); }
 .change-combo-stats .del { color: var(--red); }
+.change-combo-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px 7px 10px;
+  border-top: 1px solid var(--line-soft);
+  background: rgba(255,255,255,.02);
+}
+.change-combo-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+.change-combo-pending svg { flex: none; color: var(--accent-2); }
+.change-combo-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex: none;
+}
+.change-combo-foot-actions .ghost-sm { height: 24px; padding: 0 9px; border: 1px solid var(--line-soft); }
+.change-combo-foot-actions .btn-primary.sm { height: 24px; padding: 0 11px; display: inline-flex; align-items: center; }
 .editor-body { flex: 1; min-height: 0; overflow: auto; position: relative; }
 .editor-body.editing { overflow: hidden; display: flex; }
 .editor-edit {
@@ -1612,6 +1656,9 @@ kbd {
 .term-host .xterm { height: 100%; }
 .term-host .xterm-viewport { background: transparent !important; }
 .output-view { display: flex; flex-direction: column; }
+.output-digest { font-family: var(--sans); font-size: 11.5px; line-height: 1.65; color: var(--text-2); }
+.output-digest .md-list { gap: 2px; }
+.output-digest .md-p { margin: 0 0 6px; }
 .output-row { display: flex; gap: 10px; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,.025); }
 .out-seq { flex: 0 0 44px; color: #4e5b74; }
 .out-type { flex: 0 0 122px; color: #83a4ff; }
@@ -1631,10 +1678,11 @@ kbd {
 
 /* ── Agent panel ───────────────────────────────────────── */
 .agent {
-  width: 396px;
-  flex: 0 0 396px;
+  width: 460px;
+  flex: 0 0 460px;
   min-height: 0;
-  min-width: 0;
+  min-width: 440px;
+  max-width: 760px;
   display: flex;
   flex-direction: column;
   border-left: 1px solid var(--line);
@@ -2188,6 +2236,10 @@ kbd {
   color: #aab3c2;
   background: rgba(255,255,255,.025);
 }
+.thinking-pending {
+  color: #7f899b;
+  font-size: 11px;
+}
 .thinking-cursor {
   display: inline-block;
   width: 6px;
@@ -2331,29 +2383,99 @@ kbd {
 }
 .tool-code { color: #646d7e; }
 .tool-output { color: #7c8697; }
+.tool-md { min-width: 0; color: var(--text-2); font-size: 10.5px; line-height: 1.55; }
+.tool-md .md-p { margin: 0 0 3px; }
+.tool-md .md-list { margin: 0 0 3px; gap: 1px; }
+.tool-md .md-code-block { margin: 0; max-height: 150px; overflow: auto; }
+.tool-running-text { color: var(--text-3); font-size: 10px; }
 
+/* 编辑卡片（参考 Trae）：默认折叠为「已编辑 1 个文件」+ 文件行，展开后查看 diff 与操作 */
 .edit-card {
-  border: 1px solid rgba(127,155,255,.22);
-  border-radius: 10px;
-  overflow: hidden;
-  background: rgba(17,22,33,.86);
+  position: relative;
+  padding-left: 26px;
   animation: rise .18s ease both;
 }
-.edit-head {
+.edit-card::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  top: -10px;
+  bottom: -10px;
+  width: 1px;
+  background: rgba(255,255,255,.075);
+}
+.edit-summary {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0;
+  cursor: pointer;
+  color: #8b93a2;
+  transition: color .15s ease;
+}
+.edit-summary::-webkit-details-marker { display: none; }
+.edit-summary:hover { color: #c9d0dd; }
+.edit-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: #8b93a2;
+}
+.edit-summary:hover .edit-summary-title { color: #c9d0dd; }
+.edit-icon { color: var(--accent-2); display: inline-flex; flex: none; }
+.edit-file-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--line-soft);
-  background: rgba(93,124,255,.06);
+  gap: 7px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: 6px;
+  transition: background .12s;
 }
-.edit-icon { color: var(--accent-2); display: grid; place-items: center; flex: none; }
-.edit-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.edit-file { font-family: var(--mono); font-size: 10.5px; color: #cfd9f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.edit-hash { font-family: var(--mono); font-size: 9px; color: var(--text-3); }
-.edit-stats { display: flex; gap: 5px; font-family: var(--mono); font-size: 10px; flex: none; }
+.edit-summary:hover .edit-file-row { background: rgba(255,255,255,.04); }
+.edit-file-glyph { width: 17px; height: 16px; flex: 0 0 17px; font-size: 8px; }
+.edit-file-name {
+  flex: none;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #dbe3f3;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.edit-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+.edit-stats {
+  display: inline-flex;
+  gap: 5px;
+  margin-left: auto;
+  flex: none;
+  font-family: var(--mono);
+  font-size: 10px;
+}
 .add-count { color: var(--green); }
 .del-count { color: var(--red); }
+.edit-chevron { flex: none; color: var(--text-3); transition: transform .18s ease; }
+.edit-card[open] .edit-chevron { transform: rotate(90deg); }
+.edit-body {
+  margin: 4px 0 2px;
+  border: 1px solid rgba(127,155,255,.18);
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(17,22,33,.72);
+}
 .diff-view {
   max-height: 220px;
   overflow: auto;
@@ -2614,6 +2736,104 @@ kbd {
 .turn-summary.outcome-interrupted .outcome-dot { background: var(--yellow); }
 .summary-meta { margin-left: auto; font-family: var(--mono); font-size: 9.5px; color: #56637b; }
 
+/* 回合报告：每轮结束后的结果/异常说明（Markdown） */
+.turn-report {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: rgba(255,255,255,.022);
+  animation: rise .18s ease both;
+}
+.turn-report.outcome-aborted,
+.turn-report.outcome-interrupted,
+.turn-report.outcome-cancelled,
+.turn-report.outcome-max_steps,
+.turn-report.outcome-max_turns,
+.turn-report.outcome-stalled {
+  border-color: rgba(230,180,80,.3);
+  background: rgba(230,180,80,.05);
+}
+.turn-report.is-error {
+  border-color: rgba(240,106,106,.32);
+  background: rgba(240,106,106,.055);
+}
+.turn-report-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 11px;
+}
+.turn-report.outcome-aborted .outcome-dot,
+.turn-report.outcome-interrupted .outcome-dot,
+.turn-report.outcome-cancelled .outcome-dot,
+.turn-report.outcome-max_steps .outcome-dot,
+.turn-report.outcome-max_turns .outcome-dot,
+.turn-report.outcome-stalled .outcome-dot { background: var(--yellow); }
+.turn-report.is-error .outcome-dot { background: var(--red); }
+.turn-report-title {
+  font-weight: 600;
+  color: #d5deee;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.turn-report-meta {
+  margin-left: auto;
+  flex: none;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.turn-report-body {
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.turn-report-body .md-p { margin: 0; }
+.turn-report-body .md-p + .md-p { margin-top: 4px; }
+
+/* 任务完成后折叠执行过程（参考 Trae）：任务耗时 1m 48s > + 最终回复 */
+.turn-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.turn-group > * { flex: 0 0 auto; }
+.turn-duration {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  align-self: stretch;
+  width: 100%;
+  padding: 2px 0 2px 26px;
+  border: none;
+  background: transparent;
+  color: #8b93a2;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: color .15s ease;
+}
+.turn-duration:hover:not(:disabled) { color: #c9d0dd; }
+.turn-duration:disabled { cursor: default; }
+.turn-duration-label { font-weight: 500; }
+.turn-duration-status { color: var(--yellow); }
+.turn-duration.outcome-error .turn-duration-status { color: var(--red); }
+.turn-duration-chevron { color: #586173; transition: transform .18s ease; flex: none; }
+.turn-duration.open .turn-duration-chevron { transform: rotate(90deg); }
+.turn-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  animation: rise .18s ease both;
+}
+.turn-activity > * { flex: 0 0 auto; }
+
 .notice-bar {
   flex: none;
   margin: 0 10px 8px;
@@ -2734,11 +2954,13 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
   padding: 4px 8px 7px;
 }
+.composer-bar button { flex: none; }
 .composer-left,
-.composer-right { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.composer-right { display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; flex-wrap: nowrap; }
 .context-chip {
   display: inline-flex;
   align-items: center;
@@ -2836,9 +3058,9 @@ kbd {
   border-color: rgba(255,255,255,.18);
   background: rgba(255,255,255,.05);
 }
-.access-option-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.access-option-text strong { font-size: 11.5px; font-weight: 600; color: #e7e9ee; }
-.access-option-text span { font-size: 10px; color: #8d93a1; line-height: 1.4; }
+.access-option-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow: hidden; }
+.access-option-text strong { font-size: 11.5px; font-weight: 600; color: #e7e9ee; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.access-option-text span { font-size: 10px; color: #8d93a1; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .access-option.selected,
 .access-setting-option.selected {
   border-color: rgba(255,138,61,.55);
@@ -3701,6 +3923,7 @@ kbd {
   box-shadow: 0 14px 40px rgba(0, 0, 0, .55);
   pointer-events: auto;
   user-select: none;
+  white-space: nowrap;
   animation: ctx-in .1s ease both;
 }
 @keyframes ctx-in {
@@ -4128,6 +4351,7 @@ kbd { background: var(--surface-soft-2); }
 .tool-label,
 .edit-file,
 .thinking-node-summary,
+.turn-duration,
 .plan-title,
 .hit-symbol,
 .tree-toolbar,

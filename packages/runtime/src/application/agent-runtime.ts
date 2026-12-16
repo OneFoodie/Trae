@@ -600,13 +600,40 @@ export class AgentRuntimeCore {
             onStep: (step) => {
               steps = Math.max(steps, step);
             },
+            onThinking: (delta) => {
+              if (delta.length > 0) {
+                this.emit('subagent.thinking', { id, kind: profile.kind, delta });
+              }
+            },
+            onToolStart: (info) => {
+              this.emit('subagent.tool.start', {
+                id,
+                kind: profile.kind,
+                callId: info.callId,
+                tool: info.tool,
+                input: info.input,
+              });
+            },
             onTool: (info) => {
               this.emit('subagent.tool', {
                 id,
+                kind: profile.kind,
+                callId: info.callId,
                 tool: info.tool,
+                input: info.input,
                 ok: info.ok,
                 summary: info.summary.slice(0, 200),
               });
+              for (const change of info.changes ?? []) {
+                if (change.hunks.length === 0) continue;
+                this.emit('edit.proposed', {
+                  callId: info.callId || `subagent:${id}`,
+                  file: change.path,
+                  beforeHash: change.beforeHash,
+                  afterHash: change.afterHash,
+                  hunks: change.hunks,
+                });
+              }
             },
           },
           { ...input, mode: profile.mode, kind: profile.kind, maxSteps },

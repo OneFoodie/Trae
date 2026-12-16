@@ -9,6 +9,7 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
 import { api, getSavedUsername, isTauri, notifyUnauthorized, setAuthToken } from './api';
@@ -132,6 +133,18 @@ interface UiCard {
   findings?: Array<{ file: string; line?: number; note: string }>;
   risks?: string[];
   conflicts?: string[];
+  turnReport?: {
+    outcome: string;
+    durationMs: number;
+    inputTokens: number;
+    outputTokens: number;
+    toolCalls: number;
+    edits: number;
+    files: number;
+    errorCode?: string;
+    errorMessage?: string;
+    emptyReply: boolean;
+  };
 }
 
 type SidebarTab = 'explorer' | 'search' | 'git' | 'sessions';
@@ -143,6 +156,124 @@ interface ChangeFileRow {
   added: number;
   deleted: number;
   hasDraft: boolean;
+}
+
+/** 消息列表仅展示思考、工具调用与代码实现，隐藏子代理提示词等系统卡片。 */
+const HIDDEN_CHAT_CARD_KINDS = new Set<CardKind>([
+  'skill',
+  'mcp',
+  'subagent',
+  'critic',
+  'replan',
+  'notice',
+  'undo',
+  'plan',
+]);
+
+function isVisibleChatCard(card: UiCard): boolean {
+  if (HIDDEN_CHAT_CARD_KINDS.has(card.kind)) return false;
+  // 成功的文件编辑已由「已编辑 1 个文件」卡片展示，避免重复的工具行。
+  if (
+    card.kind === 'tool' &&
+    card.ok === true &&
+    (card.tool === 'edit_file' ||
+      card.tool === 'write_file' ||
+      card.tool === 'apply_patch' ||
+      card.tool === 'delete_file')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function maxEventSeq(list: readonly LoomEvent[]): number {
+  let max = 0;
+  for (const item of list) {
+    if (typeof item.seq === 'number' && item.seq > max) max = item.seq;
+  }
+  return max;
+}
+
+function hasOlderEvents(list: readonly LoomEvent[]): boolean {
+  const first = list.find((item) => typeof item.seq === 'number');
+  return typeof first?.seq === 'number' && first.seq > 1;
+}
+
+/** 以事件流末尾的 turn.finished 为准修正快照 busy，避免服务端收尾窗口内返回 busy=true 导致按钮卡在运行中。 */
+function resolveSnapshotBusy(state: StateResponse): boolean {
+  if (state.busy !== true) return false;
+  const list = state.events ?? [];
+  const last = list[list.length - 1];
+  return last?.type !== 'turn.finished';
+}
+
+function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    const parsed = raw ? Number(raw) : NaN;
+    if (Number.isFinite(parsed)) return Math.min(max, Math.max(min, Math.round(parsed)));
+  } catch {
+    // 忽略本地存储不可用的情况
+  }
+  return fallback;
+}
+
+const PANEL_ACTIVITY_WIDTH = 44;
+const PANEL_RESIZER_WIDTH = 5;
+const PANEL_MAIN_MIN_WIDTH = 300;
+const SIDEBAR_MIN_WIDTH = 190;
+const SIDEBAR_MAX_WIDTH = 560;
+const SIDEBAR_DEFAULT_WIDTH = 252;
+const AGENT_MIN_WIDTH = 440;
+const AGENT_MAX_WIDTH = 760;
+const AGENT_DEFAULT_WIDTH = 460;
+
+/** 根据窗口宽度约束两侧面板，确保主编辑区保留最小宽度、面板之间不重叠冲突。 */
+function fitPanelWidths(
+  viewportWidth: number,
+  sidebarOpen: boolean,
+  agentOpen: boolean,
+  sidebarWidth: number,
+  agentWidth: number,
+): { sidebarWidth: number; agentWidth: number } {
+  const resizers =
+    (sidebarOpen ? PANEL_RESIZER_WIDTH : 0) + (agentOpen ? PANEL_RESIZER_WIDTH : 0);
+  const available = Math.max(
+    280,
+    viewportWidth - PANEL_ACTIVITY_WIDTH - resizers - PANEL_MAIN_MIN_WIDTH,
+  );
+  let sw = sidebarOpen
+    ? Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, sidebarWidth))
+    : 0;
+  let aw = agentOpen ? Math.min(AGENT_MAX_WIDTH, Math.max(AGENT_MIN_WIDTH, agentWidth)) : 0;
+  if (sidebarOpen && agentOpen) {
+    if (sw + aw > available) {
+      const minSw = Math.min(SIDEBAR_MIN_WIDTH, Math.max(120, available - AGENT_MIN_WIDTH));
+      const minAw = Math.min(AGENT_MIN_WIDTH, Math.max(280, available - SIDEBAR_MIN_WIDTH));
+      let overflow = sw + aw - available;
+      const cutSide = Math.min(overflow, Math.max(0, sw - minSw));
+      sw -= cutSide;
+      overflow -= cutSide;
+      if (overflow > 0) {
+        const cutAgent = Math.min(overflow, Math.max(0, aw - minAw));
+        aw -= cutAgent;
+        overflow -= cutAgent;
+      }
+      if (overflow > 0) {
+        const total = sw + aw;
+        if (total > 0) {
+          const scale = available / total;
+          sw = Math.max(0, Math.floor(sw * scale));
+          aw = Math.max(0, Math.floor(aw * scale));
+        }
+      }
+    }
+  } else if (sidebarOpen && sw > available) {
+    sw = Math.max(Math.min(SIDEBAR_MIN_WIDTH, available), available);
+  } else if (agentOpen && aw > available) {
+    aw = Math.max(Math.min(AGENT_MIN_WIDTH, available), available);
+  }
+  return { sidebarWidth: sw, agentWidth: aw };
 }
 
 function baseName(path: string): string {
@@ -279,7 +410,9 @@ function toolActivity(card: UiCard): { icon: IconName; label: string } {
     case 'read_file':
       return {
         icon: 'reader',
-        label: `${running ? '正在读取' : failed ? '读取失败' : '已读取'} ${path || card.title || ''}`.trim(),
+        label: `${running ? '正在读取' : failed ? '读取失败' : '已读取'} ${
+          path ? baseName(path) : card.title || ''
+        }`.trim(),
       };
     case 'grep': {
       if (running) return { icon: 'search', label: `正在搜索 ${pattern}`.trim() };
@@ -287,7 +420,7 @@ function toolActivity(card: UiCard): { icon: IconName; label: string } {
       const count = /^(\d+)\s*处命中/.exec(summary)?.[1];
       return {
         icon: 'search',
-        label: count ? `找到 ${count} 行 ${pattern}`.trim() : summary || `搜索 ${pattern}`.trim(),
+        label: count ? `找到 ${count} 行` : summary || `搜索 ${pattern}`.trim(),
       };
     }
     case 'search_code':
@@ -305,7 +438,7 @@ function toolActivity(card: UiCard): { icon: IconName; label: string } {
     case 'run_command':
       return {
         icon: 'terminal',
-        label: `${running ? '正在运行' : failed ? '运行失败' : '已运行'} ${command || card.title || ''}`.trim(),
+        label: `${running ? '正在执行命令' : failed ? '命令执行失败' : '命令已执行'} ${command || card.title || ''}`.trim(),
       };
     case 'edit_file':
     case 'apply_patch':
@@ -334,6 +467,21 @@ function toolActivity(card: UiCard): { icon: IconName; label: string } {
         icon: 'search',
         label: `${running ? '正在搜索' : failed ? '搜索失败' : '已搜索'} ${typeof input.query === 'string' ? input.query : ''}`.trim(),
       };
+    case 'spawn_agent': {
+      const kind =
+        typeof input.kind === 'string'
+          ? input.kind
+          : typeof input.type === 'string'
+            ? input.type
+            : '';
+      if (running) {
+        return { icon: 'blocks', label: `子代理执行中${kind ? ` · ${kind}` : ''}` };
+      }
+      if (failed) {
+        return { icon: 'blocks', label: `子代理执行失败${summary ? ` · ${summary}` : ''}` };
+      }
+      return { icon: 'blocks', label: `子代理已完成${kind ? ` · ${kind}` : ''}` };
+    }
     default:
       return {
         icon: 'file',
@@ -342,11 +490,112 @@ function toolActivity(card: UiCard): { icon: IconName; label: string } {
   }
 }
 
+const TOOL_INPUT_LABELS: Array<[string, string]> = [
+  ['path', '路径'],
+  ['file', '文件'],
+  ['command', '命令'],
+  ['pattern', '模式'],
+  ['query', '查询'],
+  ['url', '地址'],
+  ['name', '名称'],
+  ['prompt', '提示'],
+  ['task', '任务'],
+];
+
+function truncateInline(text: string, max = 140): string {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  return cleaned.length > max ? `${cleaned.slice(0, max)}…` : cleaned;
+}
+
+/** 将工具入参压缩为少量重点字段，避免展开卡片时展示整段 JSON。 */
+function summarizeToolInput(input: unknown): string {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return '';
+  const record = input as Record<string, unknown>;
+  const lines: string[] = [];
+  const used = new Set<string>();
+  for (const [key, label] of TOOL_INPUT_LABELS) {
+    if (!(key in record)) continue;
+    used.add(key);
+    const value = record[key];
+    if (typeof value === 'string' && value.trim().length > 0) {
+      lines.push(`- **${label}**：\`${truncateInline(value.replace(/`/g, "'"))}\``);
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      lines.push(`- **${label}**：${String(value)}`);
+    }
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (used.has(key)) continue;
+    if (typeof value === 'string' && value.trim().length > 0 && value.length <= 120) {
+      lines.push(`- **${key}**：${truncateInline(value)}`);
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      lines.push(`- **${key}**：${String(value)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function markdownCodeFence(text: string, language = ''): string {
+  let maxRun = 0;
+  for (const match of text.match(/`+/g) ?? []) maxRun = Math.max(maxRun, match.length);
+  const fence = '`'.repeat(Math.max(3, maxRun + 1));
+  return `${fence}${language}\n${text}\n${fence}`;
+}
+
+/** 输出面板只保留重点事件摘要，并使用 Markdown 渲染。 */
+function buildOutputDigest(cards: readonly UiCard[]): string {
+  const blocks: string[] = [];
+  for (const card of cards.slice(-80)) {
+    if (card.kind === 'user') {
+      const text = (card.text ?? '').trim();
+      if (text) blocks.push(`**用户**\n\n${text}`);
+    } else if (card.kind === 'assistant') {
+      const text = (card.text ?? '').trim();
+      if (text) blocks.push(text);
+    } else if (card.kind === 'tool') {
+      const { label } = toolActivity(card);
+      if (label) blocks.push(`- ${label}`);
+    } else if (card.kind === 'edit') {
+      let adds = 0;
+      let dels = 0;
+      for (const hunk of card.hunks ?? []) {
+        for (const line of hunk.lines) {
+          if (line.kind === 'add') adds++;
+          else if (line.kind === 'del') dels++;
+        }
+      }
+      blocks.push(`- **修改文件** \`${card.file ?? ''}\`（+${adds} −${dels}）`);
+    } else if (card.kind === 'error') {
+      blocks.push(`- **错误** ${card.title ?? ''}：${card.text ?? ''}`);
+    } else if (card.kind === 'approval') {
+      blocks.push(`- **待确认** \`${truncateInline(card.title ?? '', 100)}\``);
+    } else if (card.kind === 'question') {
+      blocks.push(`- **待回答** ${truncateInline(card.title ?? '', 120)}`);
+    }
+  }
+  const merged: string[] = [];
+  let bullets: string[] = [];
+  const flush = (): void => {
+    if (bullets.length === 0) return;
+    merged.push(bullets.join('\n'));
+    bullets = [];
+  };
+  for (const block of blocks) {
+    if (block.startsWith('- ')) bullets.push(block);
+    else {
+      flush();
+      merged.push(block);
+    }
+  }
+  flush();
+  return merged.join('\n\n');
+}
+
 function outcomeLabel(outcome?: string): string {
   switch (outcome) {
     case 'completed':
       return '完成';
     case 'interrupted':
+    case 'aborted':
       return '已中断';
     case 'cancelled':
       return '已取消';
@@ -359,6 +608,69 @@ function outcomeLabel(outcome?: string): string {
     default:
       return outcome ?? '结束';
   }
+}
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+function turnReportTitle(outcome: string, emptyReply: boolean): string {
+  switch (outcome) {
+    case 'completed':
+      return emptyReply ? '本轮已完成（无文字回复）' : '本轮已完成';
+    case 'aborted':
+    case 'interrupted':
+    case 'cancelled':
+      return '本轮已中断';
+    case 'max_steps':
+    case 'max_turns':
+      return '达到步数上限，任务未完成';
+    case 'stalled':
+      return '任务停滞，已终止';
+    case 'error':
+      return '本轮执行失败';
+    default:
+      return `回合${outcomeLabel(outcome)}`;
+  }
+}
+
+/** 每轮结束必须给用户的回合报告（结果、异常原因、执行统计与下一步建议）。 */
+function turnReportMarkdown(card: UiCard): string {
+  const report = card.turnReport;
+  const outcome = report?.outcome ?? card.outcome ?? '';
+  const tools = report?.toolCalls ?? 0;
+  const edits = report?.edits ?? 0;
+  const files = report?.files ?? 0;
+  const bits: string[] = [];
+  if (tools > 0) bits.push(`工具调用 ${tools} 次`);
+  if (files > 0) bits.push(`修改文件 ${files} 个`);
+  else if (edits > 0) bits.push(`代码修改 ${edits} 处`);
+  const stats = bits.length > 0 ? bits.join('，') : '未执行工具调用';
+  if (outcome === 'error') {
+    const code = report?.errorCode ? `（${report.errorCode}）` : '';
+    const message = report?.errorMessage ? `：${report.errorMessage}` : '：模型或运行时异常';
+    return `**本轮执行失败**${code}${message}\n\n${stats}。可点击错误卡片重试，或重新发送消息。`;
+  }
+  if (outcome === 'aborted' || outcome === 'interrupted' || outcome === 'cancelled') {
+    return `**本轮任务已中断**：${stats}。\n\n可重新发送消息或继续未完成的任务。`;
+  }
+  if (outcome === 'max_steps' || outcome === 'max_turns') {
+    return `**达到最大步数限制，本轮尚未完成**：${stats}。\n\n可发送“继续”或重试该任务。`;
+  }
+  if (outcome === 'stalled') {
+    const detail = report?.errorMessage ? `：${report.errorMessage}` : '';
+    return `**检测到重复操作，任务已停止**${detail}。\n\n${stats}。请调整指令后重试。`;
+  }
+  if (report?.emptyReply) {
+    return `**本轮未产生文字回复**：${stats}。\n\n可点击“重新生成”或直接继续提问。`;
+  }
+  return `**本轮已完成**：${stats}。`;
 }
 
 function formatSessionTime(ts: number): string {
@@ -483,6 +795,13 @@ interface CardProjector {
   planIndex: number;
   openTextIndex: number | null;
   openThinkIndex: number | null;
+  subagentThinkIndex: Map<string, number>;
+  subagentToolIndex: Map<string, number>;
+  turnToolCalls: number;
+  turnEdits: number;
+  turnFiles: Set<string>;
+  turnErrors: Array<{ code: string; message: string }>;
+  turnHasText: boolean;
 }
 
 function createCardProjector(): CardProjector {
@@ -493,7 +812,22 @@ function createCardProjector(): CardProjector {
     planIndex: -1,
     openTextIndex: null,
     openThinkIndex: null,
+    subagentThinkIndex: new Map(),
+    subagentToolIndex: new Map(),
+    turnToolCalls: 0,
+    turnEdits: 0,
+    turnFiles: new Set(),
+    turnErrors: [],
+    turnHasText: false,
   };
+}
+
+function resetTurnStats(state: CardProjector): void {
+  state.turnToolCalls = 0;
+  state.turnEdits = 0;
+  state.turnFiles = new Set();
+  state.turnErrors = [];
+  state.turnHasText = false;
 }
 
 function closeStreams(state: CardProjector): void {
@@ -512,6 +846,7 @@ function projectEvent(state: CardProjector, ev: LoomEvent): void {
   switch (ev.type) {
     case 'user.message': {
       closeStreams(state);
+      resetTurnStats(state);
       const rawBlocks = Array.isArray(d.blocks) ? (d.blocks as unknown[]) : [];
       const blocks = rawBlocks.filter(
         (block): block is { kind: string; value: string; label?: string } =>
@@ -579,6 +914,7 @@ function projectEvent(state: CardProjector, ev: LoomEvent): void {
     case 'model.delta': {
       const delta = String(d.text ?? '');
       if (!delta) break;
+      state.turnHasText = true;
       state.openThinkIndex = null;
       if (state.openTextIndex === null) {
         state.openTextIndex = push({ key: `txt-${cards.length}`, kind: 'assistant', text: delta });
@@ -591,6 +927,7 @@ function projectEvent(state: CardProjector, ev: LoomEvent): void {
     }
     case 'tool.call': {
       closeStreams(state);
+      state.turnToolCalls += 1;
       const idx = push({
         key: `tc-${i}`,
         kind: 'tool',
@@ -624,6 +961,8 @@ function projectEvent(state: CardProjector, ev: LoomEvent): void {
     }
     case 'edit.proposed':
       closeStreams(state);
+      state.turnEdits += 1;
+      if (typeof d.file === 'string' && d.file.length > 0) state.turnFiles.add(d.file);
       push({
         key: `ed-${i}`,
         kind: 'edit',
@@ -652,57 +991,73 @@ function projectEvent(state: CardProjector, ev: LoomEvent): void {
         issues: Array.isArray(d.issues) ? (d.issues as unknown[]).map(String) : [],
       });
       break;
-    case 'subagent.start':
-      push({
-        key: `sub-${String(d.id ?? i)}`,
-        kind: 'subagent',
-        title: `子代理 · ${String(d.kind ?? 'general')}`,
-        text: String(d.task ?? ''),
-        subagentKind: String(d.kind ?? 'general'),
-        subagentTools: [],
-      });
+    case 'subagent.start': {
+      // 不展示子代理提示词；内部思考与工具调用由后续事件按常规消息卡片展示。
+      const id = String(d.id ?? '');
+      state.subagentThinkIndex.delete(id);
       break;
+    }
+    case 'subagent.thinking': {
+      const id = String(d.id ?? '');
+      const delta = String(d.delta ?? '');
+      if (!delta) break;
+      const existing = state.subagentThinkIndex.get(id);
+      if (existing !== undefined && cards[existing]) {
+        const current = cards[existing]!;
+        cards[existing] = { ...current, text: `${current.text ?? ''}${delta}` };
+      } else {
+        const idx = push({ key: `subthink-${i}`, kind: 'thinking', text: delta });
+        state.subagentThinkIndex.set(id, idx);
+      }
+      break;
+    }
+    case 'subagent.tool.start': {
+      const id = String(d.id ?? '');
+      state.subagentThinkIndex.delete(id);
+      const callId = String(d.callId ?? '');
+      const idx = push({
+        key: `subtool-${i}`,
+        kind: 'tool',
+        callId,
+        tool: String(d.tool ?? ''),
+        input: d.input,
+        text: '运行中…',
+      });
+      if (callId) state.subagentToolIndex.set(`${id}:${callId}`, idx);
+      break;
+    }
     case 'subagent.tool': {
-      const key = `sub-${String(d.id ?? '')}`;
-      const idx = cards.findIndex((card) => card.key === key);
-      if (idx >= 0) {
-        const current = cards[idx]!;
-        const nextTool = {
-          tool: String(d.tool ?? ''),
+      const id = String(d.id ?? '');
+      state.subagentThinkIndex.delete(id);
+      const callId = String(d.callId ?? '');
+      const idx = callId ? state.subagentToolIndex.get(`${id}:${callId}`) : undefined;
+      if (idx !== undefined && cards[idx]) {
+        cards[idx] = {
+          ...cards[idx]!,
           ok: d.ok === true,
-          summary: String(d.summary ?? ''),
+          text: String(d.summary ?? ''),
+          ...(d.input !== undefined ? { input: d.input } : {}),
         };
-        cards[idx] = { ...current, subagentTools: [...(current.subagentTools ?? []), nextTool] };
+      } else {
+        push({
+          key: `subtool-${i}`,
+          kind: 'tool',
+          callId,
+          tool: String(d.tool ?? ''),
+          ...(d.input !== undefined ? { input: d.input } : {}),
+          ok: d.ok === true,
+          text: String(d.summary ?? ''),
+        });
       }
       break;
     }
     case 'subagent.finished': {
-      const key = `sub-${String(d.id ?? '')}`;
-      const findings = Array.isArray(d.findings)
-        ? (d.findings as unknown[])
-            .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object')
-            .map((item) => ({
-              file: String(item.file ?? ''),
-              ...(typeof item.line === 'number' ? { line: item.line } : {}),
-              note: String(item.note ?? ''),
-            }))
-        : [];
-      const patch: Partial<UiCard> = {
-        ok: d.ok === true,
-        text: String(d.summary ?? ''),
-        subagentSteps: typeof d.steps === 'number' ? d.steps : undefined,
-        findings,
-        risks: Array.isArray(d.risks) ? (d.risks as unknown[]).map(String) : [],
-      };
-      const idx = cards.findIndex((card) => card.key === key);
-      if (idx >= 0) cards[idx] = { ...cards[idx]!, ...patch };
-      else
-        push({
-          key,
-          kind: 'subagent',
-          title: `子代理 · ${String(d.kind ?? 'general')}`,
-          ...patch,
-        });
+      const id = String(d.id ?? '');
+      state.subagentThinkIndex.delete(id);
+      const summary = String(d.summary ?? '').trim();
+      if (d.ok !== false && summary.length > 0) {
+        push({ key: `subfin-${i}`, kind: 'assistant', text: summary });
+      }
       break;
     }
     case 'subagent.aggregate':
@@ -791,6 +1146,10 @@ function projectEvent(state: CardProjector, ev: LoomEvent): void {
     }
     case 'error':
       closeStreams(state);
+      state.turnErrors.push({
+        code: String(d.code ?? 'ERROR'),
+        message: String(d.message ?? ''),
+      });
       push({
         key: `er-${i}`,
         kind: 'error',
@@ -799,17 +1158,33 @@ function projectEvent(state: CardProjector, ev: LoomEvent): void {
         ...(d.retryable === true ? { retryable: true } : {}),
       });
       break;
-    case 'turn.finished':
+    case 'turn.finished': {
       closeStreams(state);
+      const outcome = String(d.outcome ?? '');
+      const lastError = state.turnErrors.at(-1);
+      const inputTokens = Number(d.usage?.inputTokens ?? 0);
+      const outputTokens = Number(d.usage?.outputTokens ?? 0);
+      const durationMs = Number(d.durationMs ?? 0);
       push({
         key: `tf-${i}`,
         kind: 'summary',
-        outcome: String(d.outcome ?? ''),
-        text: `${String(d.usage?.inputTokens ?? 0)} in / ${String(d.usage?.outputTokens ?? 0)} out · ${String(
-          d.durationMs ?? 0,
-        )}ms`,
+        outcome,
+        text: `${inputTokens} in / ${outputTokens} out · ${durationMs}ms`,
+        turnReport: {
+          outcome,
+          durationMs,
+          inputTokens,
+          outputTokens,
+          toolCalls: state.turnToolCalls,
+          edits: state.turnEdits,
+          files: state.turnFiles.size,
+          ...(lastError ? { errorCode: lastError.code, errorMessage: lastError.message } : {}),
+          emptyReply: !state.turnHasText,
+        },
       });
+      resetTurnStats(state);
       break;
+    }
     case 'session.state': {
       const todo = Array.isArray(d.todo) ? (d.todo as TodoItem[]) : [];
       if (todo.length > 0) {
@@ -828,6 +1203,71 @@ function deriveCards(events: LoomEvent[]): UiCard[] {
   const state = createCardProjector();
   for (const ev of events) projectEvent(state, ev);
   return state.cards;
+}
+
+type ChatRenderEntry =
+  | { type: 'card'; card: UiCard; index: number }
+  | {
+      type: 'turn';
+      key: string;
+      user: { card: UiCard; index: number };
+      activity: Array<{ card: UiCard; index: number }>;
+      final: { card: UiCard; index: number } | null;
+      summary: { card: UiCard; index: number };
+    };
+
+/** 按用户回合分组消息卡片：已结束的回合折叠执行过程，仅保留「任务耗时」+ 最终回复。 */
+function buildChatEntries(cards: readonly UiCard[]): ChatRenderEntry[] {
+  const entries: ChatRenderEntry[] = [];
+  let i = 0;
+  while (i < cards.length) {
+    const card = cards[i]!;
+    if (card.kind !== 'user') {
+      entries.push({ type: 'card', card, index: i });
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < cards.length && cards[end]!.kind !== 'user') end += 1;
+    let summaryRel = -1;
+    for (let k = end - 1; k > i; k -= 1) {
+      if (cards[k]!.kind === 'summary') {
+        summaryRel = k;
+        break;
+      }
+    }
+    if (summaryRel < 0) {
+      for (let k = i; k < end; k += 1) entries.push({ type: 'card', card: cards[k]!, index: k });
+      i = end;
+      continue;
+    }
+    let finalRel = -1;
+    for (let k = summaryRel - 1; k > i; k -= 1) {
+      const candidate = cards[k]!;
+      if (candidate.kind === 'assistant' && !candidate.key.startsWith('subfin-')) {
+        finalRel = k;
+        break;
+      }
+    }
+    const activity: Array<{ card: UiCard; index: number }> = [];
+    for (let k = i + 1; k < summaryRel; k += 1) {
+      if (k === finalRel) continue;
+      activity.push({ card: cards[k]!, index: k });
+    }
+    entries.push({
+      type: 'turn',
+      key: `turn-${cards[summaryRel]!.key}`,
+      user: { card, index: i },
+      activity,
+      final: finalRel >= 0 ? { card: cards[finalRel]!, index: finalRel } : null,
+      summary: { card: cards[summaryRel]!, index: summaryRel },
+    });
+    for (let k = summaryRel + 1; k < end; k += 1) {
+      entries.push({ type: 'card', card: cards[k]!, index: k });
+    }
+    i = end;
+  }
+  return entries;
 }
 
 function expandTopDirs(nodes: TreeNode[]): Record<string, boolean> {
@@ -1167,43 +1607,46 @@ function PlanCardView({ items }: { items: TodoItem[] }) {
   );
 }
 
-/** 思考节点：流式时自动展开并逐字揭示内容，完成后可手动折叠/展开。 */
+/** 思考节点：发送后立即弹出，流式时按动画帧合并最新全文（无人工延迟），结束后强制显示全文。 */
 function ThinkingNode({ text, live }: { text: string; live: boolean }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const [shown, setShown] = useState(() => (live ? 0 : text.length));
+  const [frameText, setFrameText] = useState(text);
+  const latestTextRef = useRef(text);
+  const frameRef = useRef<number | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const textLengthRef = useRef(text.length);
-  const liveRef = useRef(live);
-  textLengthRef.current = text.length;
-  liveRef.current = live;
   // 与参考图一致：思考进行中自动展开，结束后自动收起为“思考 >”；用户手动操作后保持其选择。
   const open = userOpen ?? live;
-  const complete = shown >= text.length;
 
-  // 定时器不随 text.length 重建，避免高频 delta 反复重置导致始终不推进。
+  // 不人为延迟：每帧合并一次最新全文，避免逐字滞后；思考结束时同步刷新为完整文本。
   useEffect(() => {
-    if (complete) return;
-    const timer = window.setInterval(() => {
-      const target = textLengthRef.current;
-      setShown((prev) => {
-        if (prev >= target) return prev;
-        const remaining = target - prev;
-        if (!liveRef.current) {
-          return Math.min(target, prev + Math.max(12, Math.ceil(remaining / 4)));
-        }
-        const step = remaining > 240 ? Math.ceil(remaining / 16) + 2 : remaining > 60 ? 5 : 2;
-        return Math.min(target, prev + step);
-      });
-    }, 32);
-    return () => window.clearInterval(timer);
-  }, [complete]);
+    latestTextRef.current = text;
+    if (!live) {
+      if (frameRef.current !== null) {
+        window.cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
+      setFrameText(text);
+      return;
+    }
+    if (frameRef.current !== null) return;
+    frameRef.current = window.requestAnimationFrame(() => {
+      frameRef.current = null;
+      setFrameText(latestTextRef.current);
+    });
+  }, [text, live]);
 
-  // 思考结束后自动收起（用户手动操作过则尊重用户选择）由 open 推导；滚动跟随最新内容。
+  useEffect(
+    () => () => {
+      if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!open) return;
     const el = bodyRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [open, shown]);
+  }, [open, frameText]);
 
   return (
     <div className={`thinking-node ${live ? 'is-live' : ''} ${open ? 'is-open' : ''}`}>
@@ -1217,13 +1660,16 @@ function ThinkingNode({ text, live }: { text: string; live: boolean }) {
           {live ? <span className="thinking-spinner" aria-hidden="true" /> : <span className="thinking-dot" aria-hidden="true" />}
         </span>
         <span className="thinking-node-title">{live ? '正在思考' : '思考'}</span>
-        {text.length > 0 && <span className="thinking-node-meta">{text.length} 字</span>}
         <Icon name="chevronRight" size={12} className="thinking-node-chevron" />
       </button>
       {open && (
         <div className="thinking-node-card">
           <div className="thinking-node-body" ref={bodyRef}>
-            <MarkdownContent text={text.slice(0, shown)} className="md-thinking" />
+            {frameText.length > 0 ? (
+              <MarkdownContent text={frameText} className="md-thinking" />
+            ) : (
+              live && <span className="thinking-pending">正在思考…</span>
+            )}
             {live && <span className="thinking-cursor" aria-hidden="true" />}
           </div>
           <button
@@ -1301,11 +1747,51 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('explorer');
   const [agentOpen, setAgentOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    readStoredWidth('loom.sidebarWidth', SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+  );
+  const [agentWidth, setAgentWidth] = useState(() =>
+    readStoredWidth('loom.agentWidth', AGENT_DEFAULT_WIDTH, AGENT_MIN_WIDTH, AGENT_MAX_WIDTH),
+  );
+  const [resizingPanel, setResizingPanel] = useState<'sidebar' | 'agent' | null>(null);
+  const resizeStateRef = useRef<{ side: 'sidebar' | 'agent'; startX: number; startWidth: number } | null>(null);
   const [bottomOpen, setBottomOpen] = useState(false);
   const [bottomTab, setBottomTab] = useState<BottomTab>('terminal');
   const [agents, setAgents] = useState<AgentProfile[]>(() => DEFAULT_AGENTS.map((agent) => ({ ...agent })));
   const [selectedAgentId, setSelectedAgentId] = useState<string>(DEFAULT_AGENT_ID);
   const [visibleCardLimit, setVisibleCardLimit] = useState<number>(80);
+  const [expandedTurns, setExpandedTurns] = useState<Record<string, boolean>>({});
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const historyLoadingRef = useRef(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('loom.sidebarWidth', String(sidebarWidth));
+    } catch {
+      // 忽略本地存储不可用的情况
+    }
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('loom.agentWidth', String(agentWidth));
+    } catch {
+      // 忽略本地存储不可用的情况
+    }
+  }, [agentWidth]);
+
+  // 窗口缩放或面板显隐变化时重新约束宽度，避免两侧面板挤压主区域或互相重叠。
+  useEffect(() => {
+    const sync = (): void => {
+      const next = fitPanelWidths(window.innerWidth, sidebarOpen, agentOpen, sidebarWidth, agentWidth);
+      setSidebarWidth((prev) => (prev === next.sidebarWidth ? prev : next.sidebarWidth));
+      setAgentWidth((prev) => (prev === next.agentWidth ? prev : next.agentWidth));
+    };
+    sync();
+    window.addEventListener('resize', sync);
+    return () => window.removeEventListener('resize', sync);
+  }, [sidebarOpen, agentOpen, sidebarWidth, agentWidth]);
 
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [treeLoading, setTreeLoading] = useState(false);
@@ -1350,6 +1836,7 @@ export default function App() {
     projector: CardProjector;
   } | null>(null);
   const eventsRef = useRef<LoomEvent[]>([]);
+  const maxEventSeqRef = useRef(0);
   const filesRef = useRef<Record<string, string>>({});
   const draftsRef = useRef<Record<string, string>>({});
   const editHistoryRef = useRef<Record<string, { stack: string[]; index: number; lastPushAt: number }>>({});
@@ -1424,8 +1911,12 @@ export default function App() {
       }
       if (!res.ok) return;
       const data = (await res.json()) as StateResponse;
+      // 事件流已经收到更新的事件（如 turn.finished）时，忽略较早抓取的状态快照，避免把 busy 重新置回 true。
+      const serverSeq = maxEventSeq(data.events ?? []);
+      if (serverSeq < maxEventSeqRef.current) return;
+      if (serverSeq > maxEventSeqRef.current) maxEventSeqRef.current = serverSeq;
       setInfo(data);
-      setBusy(data.busy);
+      setBusy(resolveSnapshotBusy(data));
     } catch {
       // 忽略刷新失败，由 notice 与连接点提示。
     }
@@ -1437,8 +1928,55 @@ export default function App() {
       if (typeof item.seq === 'number') seen.add(item.seq);
     }
     seenEventSeqsRef.current = seen;
+    maxEventSeqRef.current = maxEventSeq(nextEvents);
+    setHistoryHasMore(hasOlderEvents(nextEvents));
     setEvents(nextEvents);
   }, []);
+
+  const loadOlderHistory = useCallback(async () => {
+    const sid = info?.sessionId;
+    if (!sid || historyLoadingRef.current) return;
+    const earliest = eventsRef.current.find((item) => typeof item.seq === 'number')?.seq;
+    if (typeof earliest !== 'number' || earliest <= 1) {
+      setHistoryHasMore(false);
+      return;
+    }
+    historyLoadingRef.current = true;
+    setHistoryLoading(true);
+    try {
+      const res = await fetch(
+        api(`/api/sessions/events?id=${encodeURIComponent(sid)}&beforeSeq=${earliest}&limit=2000`),
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        events?: LoomEvent[];
+        hasMore?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        setNotice(data.error ?? '加载历史消息失败');
+        return;
+      }
+      const older = Array.isArray(data.events) ? data.events : [];
+      if (older.length > 0) {
+        for (const item of older) {
+          if (typeof item.seq === 'number') seenEventSeqsRef.current.add(item.seq);
+        }
+        cardCacheRef.current = null;
+        setEvents((prev) => {
+          const existing = new Set(prev.map((item) => item.seq).filter((seq) => typeof seq === 'number'));
+          const merged = older.filter((item) => typeof item.seq !== 'number' || !existing.has(item.seq));
+          return [...merged, ...prev];
+        });
+        setVisibleCardLimit((prev) => prev + 80);
+      }
+      setHistoryHasMore(data.hasMore === true);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      historyLoadingRef.current = false;
+      setHistoryLoading(false);
+    }
+  }, [info?.sessionId]);
 
   /** 会话级操作（编辑重发/重新生成/重试/分支）后以服务端事件流为准重置前端状态。 */
   const reloadSessionState = useCallback(async (): Promise<StateResponse | null> => {
@@ -1447,7 +1985,7 @@ export default function App() {
       if (!res.ok) return null;
       const data = (await res.json()) as StateResponse;
       setInfo(data);
-      setBusy(data.busy);
+      setBusy(resolveSnapshotBusy(data));
       resetSessionEvents(data.events ?? []);
       return data;
     } catch {
@@ -1557,9 +2095,11 @@ export default function App() {
   }, [ready, info?.workspaceRoot, sidebarOpen, sidebarTab, refreshSessions]);
 
   const applySessionState = useCallback((state: StateResponse) => {
+    maxEventSeqRef.current = maxEventSeq(state.events ?? []);
     setInfo(state);
     setEvents(state.events ?? []);
-    setBusy(state.busy);
+    setHistoryHasMore(hasOlderEvents(state.events ?? []));
+    setBusy(resolveSnapshotBusy(state));
     setAnswered({});
     setQuestionAnswers({});
     setAcceptedEdits({});
@@ -1814,6 +2354,10 @@ export default function App() {
     setReady(false);
     setInfo(null);
     setEvents([]);
+    setHistoryHasMore(false);
+    setHistoryLoading(false);
+    historyLoadingRef.current = false;
+    maxEventSeqRef.current = 0;
     setBusy(false);
     setSessions([]);
     setTree([]);
@@ -1856,9 +2400,11 @@ export default function App() {
         }
         if (!res.ok) return;
         const data = (await res.json()) as StateResponse;
+        maxEventSeqRef.current = maxEventSeq(data.events ?? []);
         setInfo(data);
         setEvents(data.events ?? []);
-        setBusy(data.busy);
+        setHistoryHasMore(hasOlderEvents(data.events ?? []));
+        setBusy(resolveSnapshotBusy(data));
         setReady(true);
         if (data.workspaceRoot) {
           await refreshTree();
@@ -2078,9 +2624,11 @@ export default function App() {
         const data = (await res.json()) as StateResponse;
         if (cancelled) return;
         setAuthStatus(status);
+        maxEventSeqRef.current = maxEventSeq(data.events ?? []);
         setInfo(data);
         setEvents(data.events ?? []);
-        setBusy(data.busy);
+        setHistoryHasMore(hasOlderEvents(data.events ?? []));
+        setBusy(resolveSnapshotBusy(data));
         setReady(true);
         setNotice(null);
         if (data.workspaceRoot) {
@@ -2121,6 +2669,10 @@ export default function App() {
     const last = eventsRef.current.at(-1);
     const since = last?.seq ?? 0;
     const source = new EventSource(api(`/api/events?sinceSeq=${since}`));
+    source.onopen = () => {
+      // 重连后以服务端快照校正一次运行态，避免断线期间漏掉 turn.finished。
+      void refreshState();
+    };
     source.onmessage = (message) => {
       try {
         const ev = JSON.parse(message.data) as LoomEvent;
@@ -2131,6 +2683,9 @@ export default function App() {
         if (ev.sessionId && activeSessionId && ev.sessionId !== activeSessionId) {
           if (ev.type === 'turn.finished' || ev.type === 'user.message') void refreshSessions();
           return;
+        }
+        if (typeof ev.seq === 'number' && ev.seq > maxEventSeqRef.current) {
+          maxEventSeqRef.current = ev.seq;
         }
         setEvents((prev) => [...prev, ev]);
         const d = ev.data ?? {};
@@ -2231,7 +2786,7 @@ export default function App() {
     const el = chatScrollRef.current;
     if (!el || !autoScrollRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [events.length]);
+  }, [events.length, busy]);
 
   const cards = useMemo(() => {
     const cached = cardCacheRef.current;
@@ -2254,6 +2809,9 @@ export default function App() {
     cardCacheRef.current = { events, projector };
     return projector.cards;
   }, [events]);
+  const chatCards = useMemo(() => cards.filter(isVisibleChatCard), [cards]);
+  const chatEntries = useMemo(() => buildChatEntries(chatCards), [chatCards]);
+  const outputDigest = useMemo(() => buildOutputDigest(chatCards), [chatCards]);
   const treeFilePaths = useMemo(() => {
     const out: string[] = [];
     const walk = (nodes: TreeNode[]): void => {
@@ -2269,10 +2827,8 @@ export default function App() {
     () => (workspaceFiles.length > 0 ? workspaceFiles : treeFilePaths.slice(0, 2000)),
     [workspaceFiles, treeFilePaths],
   );
-  const reviewLocked = useMemo(() => Object.keys(pendingReviewFiles).length > 0, [pendingReviewFiles]);
-  const displayState = reviewLocked
-    ? 'review'
-    : info?.state && info.state !== 'idle'
+  const displayState =
+    info?.state && info.state !== 'idle'
       ? info.state
       : busy
         ? 'thinking'
@@ -2280,7 +2836,19 @@ export default function App() {
   const stateKey = `state.${displayState}`;
   const translatedState = tr(stateKey);
   const displayStateText = translatedState === stateKey ? stateLabel(displayState) : translatedState;
-  const canSend = prompt.trim().length > 0 && !reviewLocked;
+  // 发送后立即弹出思考占位：在模型首 token 或工具结果返回前就显示“正在思考”，首个思考片段到达后由真实思考卡接管。
+  const lastVisibleCard = chatCards[chatCards.length - 1];
+  const pendingThinking =
+    busy &&
+    displayState !== 'awaiting_approval' &&
+    displayState !== 'awaiting_user' &&
+    (!lastVisibleCard ||
+      (lastVisibleCard.kind !== 'thinking' &&
+        lastVisibleCard.kind !== 'assistant' &&
+        lastVisibleCard.kind !== 'approval' &&
+        lastVisibleCard.kind !== 'question' &&
+        !(lastVisibleCard.kind === 'tool' && lastVisibleCard.ok === undefined)));
+  const canSend = prompt.trim().length > 0;
   const selectedAgent =
     agents.find((agent) => agent.id === selectedAgentId) ?? agents[0] ?? DEFAULT_AGENTS[0]!;
   const inlineEdit = useMemo(() => {
@@ -2567,6 +3135,7 @@ export default function App() {
         });
         if (!res.ok) {
           const data = (await res.json().catch(() => ({}))) as { error?: string };
+          setBusy(false);
           setNotice(data.error ?? '请求失败');
           return false;
         }
@@ -2576,6 +3145,7 @@ export default function App() {
         if (files.length > 0) recordRecentFiles(files);
         return true;
       } catch (err) {
+        setBusy(false);
         setNotice(err instanceof Error ? err.message : String(err));
         return false;
       } finally {
@@ -2707,7 +3277,7 @@ export default function App() {
           return;
         }
         setInfo(data.state);
-        setBusy(data.state.busy);
+        setBusy(resolveSnapshotBusy(data.state));
         resetSessionEvents(data.state.events ?? []);
         void refreshSessions();
         if (data.session) setNotice(`已创建分支会话：${data.session.title}`);
@@ -2845,10 +3415,6 @@ export default function App() {
       if (!ok) setNotice('重新发送失败');
       return;
     }
-    if (reviewLocked) {
-      setNotice(tr('review.locked'));
-      return;
-    }
     const originalPrompt = prompt;
     const restoreInput = (): void => {
       composerRef.current?.setText(originalPrompt);
@@ -2887,7 +3453,6 @@ export default function App() {
     busy,
     info?.sessionId,
     queue,
-    reviewLocked,
     tr,
     selectedAgentId,
     createSession,
@@ -2900,7 +3465,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!ready || !info?.sessionId || busy || switchingSession || reviewLocked) return;
+    if (!ready || !info?.sessionId || busy || switchingSession) return;
     if (queueFlushingRef.current) return;
     const sid = info.sessionId;
     const next = queue.find((item) => item.sessionId === sid);
@@ -2915,7 +3480,7 @@ export default function App() {
         queueFlushingRef.current = false;
       }
     })();
-  }, [ready, info?.sessionId, busy, switchingSession, reviewLocked, queue, submitTaskPayload]);
+  }, [ready, info?.sessionId, busy, switchingSession, queue, submitTaskPayload]);
 
   const post = useCallback(async (url: string, body?: unknown): Promise<unknown> => {
     try {
@@ -3008,7 +3573,9 @@ export default function App() {
 
   const stop = useCallback(async () => {
     await post('/api/stop');
-  }, [post]);
+    // 兜底同步：若任务已结束但前端仍停留在运行态，直接以服务端状态校正。
+    void refreshState();
+  }, [post, refreshState]);
 
   const runSearch = useCallback(async (override?: string) => {
     const q = (override ?? searchQuery).trim();
@@ -3280,6 +3847,56 @@ export default function App() {
     if (tab === 'search') requestAnimationFrame(() => searchInputRef.current?.focus());
   }, [sidebarOpen, sidebarTab]);
 
+  const beginPanelResize = useCallback(
+    (side: 'sidebar' | 'agent', event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      resizeStateRef.current = {
+        side,
+        startX: event.clientX,
+        startWidth: side === 'sidebar' ? sidebarWidth : agentWidth,
+      };
+      setResizingPanel(side);
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+      const onMove = (moveEvent: globalThis.PointerEvent) => {
+        const state = resizeStateRef.current;
+        if (!state) return;
+        const dx = moveEvent.clientX - state.startX;
+        const resizers =
+          (sidebarOpen ? PANEL_RESIZER_WIDTH : 0) + (agentOpen ? PANEL_RESIZER_WIDTH : 0);
+        const available = Math.max(
+          280,
+          window.innerWidth - PANEL_ACTIVITY_WIDTH - resizers - PANEL_MAIN_MIN_WIDTH,
+        );
+        if (state.side === 'sidebar') {
+          const other = agentOpen ? agentWidth : 0;
+          const max = Math.min(SIDEBAR_MAX_WIDTH, Math.max(160, available - other));
+          const min = Math.min(SIDEBAR_MIN_WIDTH, max);
+          setSidebarWidth(Math.min(max, Math.max(min, state.startWidth + dx)));
+        } else {
+          const other = sidebarOpen ? sidebarWidth : 0;
+          const max = Math.min(AGENT_MAX_WIDTH, Math.max(280, available - other));
+          const min = Math.min(AGENT_MIN_WIDTH, max);
+          setAgentWidth(Math.min(max, Math.max(min, state.startWidth - dx)));
+        }
+      };
+      const onUp = () => {
+        resizeStateRef.current = null;
+        setResizingPanel(null);
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [agentOpen, agentWidth, sidebarOpen, sidebarWidth],
+  );
+
   const changedList = Object.keys(changedFiles);
   const activeSessionId = info?.sessionId ?? null;
   const gitCount = gitStatus?.files.length ?? 0;
@@ -3412,53 +4029,66 @@ export default function App() {
         await saveFile(file);
       }
       const hunks = agentHunksByFile.get(file) ?? [];
-      if (hunks.length === 0) return;
-      setHunkStates((prev) => {
-        const next = { ...prev };
-        for (const item of hunks) next[hunkStateKey(item.callId, file, item.index)] = 'accepted';
-        return next;
-      });
-      const editCards = cards.filter((card) => card.kind === 'edit' && card.file === file);
-      if (editCards.length > 0) {
-        setAcceptedEdits((prev) => {
+      if (hunks.length > 0) {
+        setHunkStates((prev) => {
           const next = { ...prev };
-          for (const card of editCards) next[card.key] = true;
+          for (const item of hunks) next[hunkStateKey(item.callId, file, item.index)] = 'accepted';
           return next;
         });
+        const editCards = cards.filter((card) => card.kind === 'edit' && card.file === file);
+        if (editCards.length > 0) {
+          setAcceptedEdits((prev) => {
+            const next = { ...prev };
+            for (const card of editCards) next[card.key] = true;
+            return next;
+          });
+        }
       }
+      // 同意后同步清理文件状态：移除改动标记与待审阅状态，刷新文件树与 Git 状态。
+      setChangedFiles((prev) => {
+        if (!prev[file]) return prev;
+        const next = { ...prev };
+        delete next[file];
+        return next;
+      });
       setPendingReviewFiles((prev) => {
         if (!prev[file]) return prev;
         const next = { ...prev };
         delete next[file];
         return next;
       });
+      void refreshTree();
+      void refreshGit();
     },
-    [activeFile, agentHunksByFile, cards, saveFile],
+    [activeFile, agentHunksByFile, cards, refreshGit, refreshTree, saveFile],
   );
 
   const rejectChangeRow = useCallback(
     async (row: ChangeFileRow) => {
       const file = row.file;
+      let handled = false;
       if (row.hasDraft && file === activeFile) {
         clearDraft(file);
-        if ((agentHunksByFile.get(file) ?? []).length === 0) return;
+        handled = true;
       }
       const hunks = agentHunksByFile.get(file) ?? [];
-      if (hunks.length === 0) return;
       let rejected = 0;
       for (const item of [...hunks].reverse()) {
         const result = await post('/api/edit/reject', { path: file, hunk: item.hunk });
         if (result === null) break;
         rejected++;
+        handled = true;
         setHunkStates((prev) => ({
           ...prev,
           [hunkStateKey(item.callId, file, item.index)]: 'rejected',
         }));
       }
-      if (rejected === 0) return;
-      const text = await fetchFileText(file);
-      if (text !== null) syncFileFromDisk(file, text);
-      if (rejected === hunks.length) {
+      if (rejected > 0) {
+        const text = await fetchFileText(file);
+        if (text !== null) syncFileFromDisk(file, text);
+      }
+      if (!handled) return;
+      if (hunks.length === 0 || rejected === hunks.length) {
         setChangedFiles((prev) => {
           if (!prev[file]) return prev;
           const next = { ...prev };
@@ -3477,6 +4107,18 @@ export default function App() {
     },
     [activeFile, agentHunksByFile, clearDraft, fetchFileText, post, refreshGit, refreshTree, syncFileFromDisk],
   );
+
+  const acceptAllChangeRows = useCallback(async () => {
+    for (const row of changeRows) {
+      await acceptChangeRow(row);
+    }
+  }, [acceptChangeRow, changeRows]);
+
+  const rejectAllChangeRows = useCallback(async () => {
+    for (const row of changeRows) {
+      await rejectChangeRow(row);
+    }
+  }, [changeRows, rejectChangeRow]);
 
   const changeTotals = useMemo(
     () =>
@@ -4405,21 +5047,30 @@ export default function App() {
         }
       }
       const accepted = acceptedEdits[card.key] === true;
+      const filePath = card.file ?? '';
       return (
-        <div key={card.key} className="edit-card">
-          <div className="edit-head">
-            <span className="edit-icon">
-              <Icon name="diff" size={13} />
+        <details key={card.key} className={`edit-card ${accepted ? 'accepted' : ''}`}>
+          <summary className="edit-summary">
+            <span className="edit-summary-title">
+              <span className="edit-icon">
+                <Icon name="edit" size={12} />
+              </span>
+              已编辑 1 个文件
             </span>
-            <div className="edit-title">
-              <span className="edit-file">{card.file}</span>
-              <span className="edit-hash">{card.title}</span>
-            </div>
-            <span className="edit-stats">
-              {adds > 0 && <span className="add-count">+{adds}</span>}
-              {dels > 0 && <span className="del-count">-{dels}</span>}
+            <span className="edit-file-row">
+              <span className={`file-glyph edit-file-glyph ${fileClass(filePath)}`}>
+                {fileGlyph(filePath)}
+              </span>
+              <span className="edit-file-name">{baseName(filePath)}</span>
+              <span className="edit-file-path">{dirOf(filePath)}</span>
+              <span className="edit-stats">
+                <span className="add-count">+{adds}</span>
+                <span className="del-count">-{dels}</span>
+              </span>
+              <Icon name="chevronRight" size={11} className="edit-chevron" />
             </span>
-          </div>
+          </summary>
+          <div className="edit-body">
           <div className="diff-view">
             {hunks.map((hunk, hi) => {
               const state = hunkStates[hunkStateKey(card.callId, card.file, hi)];
@@ -4514,7 +5165,8 @@ export default function App() {
               撤销
             </button>
           </div>
-        </div>
+          </div>
+        </details>
       );
     }
     if (card.kind === 'question') {
@@ -4579,6 +5231,7 @@ export default function App() {
       const activity = toolActivity(card);
       const activityClass =
         card.ok === true ? 'ok' : card.ok === false ? 'failed' : 'running';
+      const inputSummary = summarizeToolInput(card.input);
       return (
         <details
           key={card.key}
@@ -4602,10 +5255,19 @@ export default function App() {
             <Icon name="chevronRight" size={11} className="tool-chevron" />
           </summary>
           <div className="tool-body">
-            {card.input !== undefined && (
-              <pre className="tool-code">{JSON.stringify(card.input, null, 2)}</pre>
+            {inputSummary && (
+              <div className="tool-md">
+                <MarkdownContent text={inputSummary} />
+              </div>
             )}
-            <pre className="tool-output">{card.text || '无输出'}</pre>
+            {card.text &&
+              (card.ok === undefined ? (
+                <div className="tool-running-text">{card.text}</div>
+              ) : (
+                <div className="tool-md tool-md-output">
+                  <MarkdownContent text={markdownCodeFence(card.text, 'text')} />
+                </div>
+              ))}
           </div>
         </details>
       );
@@ -4738,7 +5400,10 @@ export default function App() {
     }
     if (card.kind === 'thinking') {
       const thinkingText = card.text ?? '';
-      const live = busy && info?.state === 'thinking' && cardIndex === cards.length - 1;
+      const live =
+        busy &&
+        cardIndex === chatCards.length - 1 &&
+        (info?.state === 'thinking' || card.key.startsWith('subthink-'));
       return (
         <ThinkingNode
           key={`${info?.sessionId ?? ''}-${card.key}`}
@@ -4875,11 +5540,92 @@ export default function App() {
         </div>
       );
     }
+    if (card.kind === 'summary') {
+      const report = card.turnReport;
+      const outcome = card.outcome ?? report?.outcome ?? 'completed';
+      const emptyReply = report?.emptyReply === true;
+      const metaParts: string[] = [];
+      const duration = formatDurationMs(report?.durationMs ?? 0);
+      if (duration) metaParts.push(duration);
+      if ((report?.toolCalls ?? 0) > 0) metaParts.push(`工具 ${report!.toolCalls}`);
+      if ((report?.files ?? 0) > 0) metaParts.push(`文件 ${report!.files}`);
+      if (report && (report.inputTokens > 0 || report.outputTokens > 0)) {
+        metaParts.push(`${report.inputTokens}/${report.outputTokens} tok`);
+      }
+      return (
+        <div
+          key={card.key}
+          className={`turn-report outcome-${outcome} ${
+            outcome === 'error' || outcome === 'stalled' ? 'is-error' : ''
+          }`}
+        >
+          <div className="turn-report-head">
+            <span className="outcome-dot" />
+            <span className="turn-report-title">{turnReportTitle(outcome, emptyReply)}</span>
+            {metaParts.length > 0 && <span className="turn-report-meta">{metaParts.join(' · ')}</span>}
+          </div>
+          <div className="turn-report-body">
+            <MarkdownContent text={turnReportMarkdown(card)} />
+          </div>
+        </div>
+      );
+    }
     return (
       <div key={card.key} className={`turn-summary outcome-${card.outcome ?? 'event'}`}>
         <span className="outcome-dot" />
         <span>回合{outcomeLabel(card.outcome)}</span>
         <span className="summary-meta">{card.text}</span>
+      </div>
+    );
+  };
+
+  /** 已结束回合：折叠思考/读取/编辑/命令过程为「任务耗时 X >」，仅展示最终回复；异常或空回复保留回合报告。 */
+  const renderTurnGroup = (entry: Extract<ChatRenderEntry, { type: 'turn' }>) => {
+    const summary = entry.summary.card;
+    const report = summary.turnReport;
+    const outcome = summary.outcome ?? report?.outcome ?? 'completed';
+    const emptyReply = report?.emptyReply === true;
+    const abnormal = outcome !== 'completed' || emptyReply;
+    const duration = formatDurationMs(report?.durationMs ?? 0);
+    const expanded = expandedTurns[entry.key] === true;
+    const hasActivity = entry.activity.length > 0;
+    const showHeader = hasActivity || abnormal;
+    const statusText =
+      outcome === 'completed'
+        ? emptyReply
+          ? '未产生文字回复'
+          : ''
+        : outcome === 'max_steps' || outcome === 'max_turns'
+          ? '达到步数上限'
+          : `本轮${outcomeLabel(outcome)}`;
+    return (
+      <div key={entry.key} className="turn-group">
+        {renderCard(entry.user.card, entry.user.index)}
+        {showHeader && (
+          <button
+            type="button"
+            className={`turn-duration ${expanded ? 'open' : ''} outcome-${outcome}`}
+            aria-expanded={expanded}
+            disabled={!hasActivity}
+            onClick={() =>
+              setExpandedTurns((prev) => ({ ...prev, [entry.key]: !prev[entry.key] }))
+            }
+          >
+            <span className="turn-duration-label">
+              {duration ? `任务耗时 ${duration}` : '任务完成'}
+            </span>
+            {statusText && <span className="turn-duration-status">{statusText}</span>}
+            {hasActivity && <Icon name="chevronRight" size={11} className="turn-duration-chevron" />}
+          </button>
+        )}
+        {expanded && (
+          <div className="turn-activity">
+            {entry.activity.map(({ card, index }) => renderCard(card, index))}
+            {!abnormal && renderCard(summary, entry.summary.index)}
+          </div>
+        )}
+        {entry.final && renderCard(entry.final.card, entry.final.index)}
+        {abnormal && renderCard(summary, entry.summary.index)}
       </div>
     );
   };
@@ -5180,7 +5926,7 @@ export default function App() {
         </nav>
 
         {sidebarOpen && (
-          <aside className="sidebar">
+          <aside className="sidebar" style={{ width: sidebarWidth, flexBasis: sidebarWidth }}>
             {sidebarTab === 'explorer' ? (
               <>
                 <div className="sidebar-head">
@@ -5559,6 +6305,16 @@ export default function App() {
             )}
           </aside>
         )}
+        {sidebarOpen && (
+          <div
+            className={`panel-resizer ${resizingPanel === 'sidebar' ? 'dragging' : ''}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整侧边栏宽度"
+            title="拖拽调整侧边栏宽度"
+            onPointerDown={(event) => beginPanelResize('sidebar', event)}
+          />
+        )}
 
         <main className="main">
           <section className="editor">
@@ -5881,31 +6637,11 @@ export default function App() {
                   </Suspense>
                 )}
                 {bottomTab === 'output' &&
-                  (events.length === 0 ? (
-                    <div className="panel-empty">暂无可观测事件。</div>
+                  (outputDigest.length === 0 ? (
+                    <div className="panel-empty">暂无可展示的重点内容。</div>
                   ) : (
-                    <div className="output-view">
-                      {events.slice(-120).map((ev, index) => (
-                        <div
-                          key={`${ev.seq ?? index}-${index}`}
-                          className="output-row"
-                          onContextMenu={(event) =>
-                            openContextMenu(event, [
-                              {
-                                id: 'copy-event',
-                                label: '复制事件 JSON',
-                                icon: 'file',
-                                onSelect: () => void copyText(JSON.stringify(ev, null, 2)),
-                              },
-                              { id: 'copy-type', label: '复制事件类型', icon: 'blocks', onSelect: () => void copyText(ev.type) },
-                            ])
-                          }
-                        >
-                          <span className="out-seq">#{ev.seq ?? '-'}</span>
-                          <span className={`out-type type-${ev.type.replace(/\./g, '-')}`}>{ev.type}</span>
-                          <span className="out-data">{JSON.stringify(ev.data ?? {}).slice(0, 180)}</span>
-                        </div>
-                      ))}
+                    <div className="output-digest">
+                      <MarkdownContent text={outputDigest} />
                     </div>
                   ))}
                 {bottomTab === 'problems' &&
@@ -5938,7 +6674,16 @@ export default function App() {
         </main>
 
         {agentOpen && (
-          <aside className="agent">
+          <>
+            <div
+              className={`panel-resizer ${resizingPanel === 'agent' ? 'dragging' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整对话面板宽度"
+              title="拖拽调整对话面板宽度"
+              onPointerDown={(event) => beginPanelResize('agent', event)}
+            />
+            <aside className="agent" style={{ width: agentWidth, flexBasis: agentWidth }}>
             <div className="agent-header">
               <div className="agent-brand">
                 <span className="agent-logo">
@@ -5988,7 +6733,7 @@ export default function App() {
                 autoScrollRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
               }}
             >
-              {cards.length === 0 ? (
+              {chatCards.length === 0 ? (
                 <div className="chat-welcome">
                   <div className="welcome-mark">
                     <Icon name="sparkle" size={20} />
@@ -6018,25 +6763,39 @@ export default function App() {
                 </div>
               ) : (
                 (() => {
-                  const hiddenCount = Math.max(0, cards.length - visibleCardLimit);
-                  const visibleCards = hiddenCount > 0 ? cards.slice(-visibleCardLimit) : cards;
-                  const startIndex = cards.length - visibleCards.length;
+                  const hiddenCount = Math.max(0, chatEntries.length - visibleCardLimit);
+                  const visibleEntries =
+                    hiddenCount > 0 ? chatEntries.slice(-visibleCardLimit) : chatEntries;
                   return (
                     <>
-                      {hiddenCount > 0 && (
+                      {(hiddenCount > 0 || historyHasMore) && (
                         <div className="chat-history-fold">
                           <button
                             type="button"
                             className="ghost-sm"
-                            onClick={() =>
-                              setVisibleCardLimit((prev) => Math.min(cards.length, prev + 80))
-                            }
+                            disabled={historyLoading}
+                            onClick={() => {
+                              if (hiddenCount > 0) {
+                                setVisibleCardLimit((prev) => Math.min(chatEntries.length, prev + 80));
+                              } else {
+                                void loadOlderHistory();
+                              }
+                            }}
                           >
-                            加载更早消息（已折叠 {hiddenCount} 条）
+                            {historyLoading
+                              ? '正在加载历史…'
+                              : hiddenCount > 0
+                                ? `加载更早消息（已折叠 ${hiddenCount} 条）`
+                                : '加载更早历史记录'}
                           </button>
                         </div>
                       )}
-                      {visibleCards.map((card, index) => renderCard(card, startIndex + index))}
+                      {visibleEntries.map((entry) =>
+                        entry.type === 'turn'
+                          ? renderTurnGroup(entry)
+                          : renderCard(entry.card, entry.index),
+                      )}
+                      {pendingThinking && <ThinkingNode key="pending-think" text="" live />}
                     </>
                   );
                 })()
@@ -6055,16 +6814,6 @@ export default function App() {
             )}
 
             <div className="composer-wrap">
-              {reviewLocked && (
-                <div className="review-banner" role="status">
-                  <Icon name="diff" size={13} />
-                  <span>{tr('review.banner', { count: Object.keys(pendingReviewFiles).length })}</span>
-                  <span className="spacer" />
-                  <button type="button" className="btn-primary sm" onClick={acceptAllChanges}>
-                    {tr('review.acceptAll')}
-                  </button>
-                </div>
-              )}
               {showBudgetDetails && (
                 <div className="budget-details">
                   <div className="budget-details-head">
@@ -6146,51 +6895,77 @@ export default function App() {
                     title="展开或收起修改记录，点击记录可跳转到右侧编辑器对应行"
                   >
                     <Icon name="diff" size={12} />
-                    <span className="change-combo-title">修改记录</span>
-                    <span className="change-combo-count">{changeRows.length}</span>
+                    <span className="change-combo-title">{changeRows.length} 个文件已更改</span>
                     <span className="change-combo-totals">
-                      {changeTotals.added > 0 && <span className="add">+{changeTotals.added}</span>}
-                      {changeTotals.deleted > 0 && <span className="del">-{changeTotals.deleted}</span>}
+                      <span className="add">+{changeTotals.added}</span>
+                      <span className="del">-{changeTotals.deleted}</span>
                     </span>
                     <Icon name="chevronDown" size={11} className="change-combo-chevron" />
                   </button>
                   {changeMenuOpen && (
-                    <div className="change-combo-panel" role="listbox" aria-label="修改记录">
-                      {changeRows.map((row) => (
-                        <div
-                          key={row.file}
-                          role="option"
-                          className="change-combo-row"
-                          onContextMenu={(event) => openChangeRowMenu(event, row)}
-                        >
+                    <>
+                      <div className="change-combo-panel" role="listbox" aria-label="修改记录">
+                        {changeRows.map((row) => (
+                          <div
+                            key={row.file}
+                            role="option"
+                            className="change-combo-row"
+                            onContextMenu={(event) => openChangeRowMenu(event, row)}
+                          >
+                            <button
+                              type="button"
+                              className="change-combo-row-main"
+                              onClick={() => jumpToChangeRecord(row)}
+                              title={`跳转到 ${row.file} 第 ${row.line} 行`}
+                            >
+                              <span className={`file-glyph change-combo-icon ${fileClass(row.file)}`}>
+                                {fileGlyph(row.file)}
+                              </span>
+                              <span className="change-combo-file">{baseName(row.file)}</span>
+                              <span className="change-combo-path">{dirOf(row.file)}</span>
+                              <span className="change-combo-stats">
+                                <span className="add">+{row.added}</span>
+                                <span className="del">-{row.deleted}</span>
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="change-combo-more"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openChangeRowMenu(event, row);
+                              }}
+                              title="同意 / 拒绝"
+                              aria-label={`${baseName(row.file)} 更多操作`}
+                            >
+                              <Icon name="more" size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="change-combo-foot">
+                        <span className="change-combo-pending">
+                          <Icon name="diff" size={11} />
+                          {changeRows.length} 个文件待审
+                        </span>
+                        <div className="change-combo-foot-actions">
                           <button
                             type="button"
-                            className="change-combo-row-main"
-                            onClick={() => jumpToChangeRecord(row)}
-                            title={`跳转到 ${row.file} 第 ${row.line} 行`}
+                            className="ghost-sm"
+                            onClick={() => void rejectAllChangeRows()}
                           >
-                            <span className="change-combo-file">{baseName(row.file)}</span>
-                            <span className="change-combo-path">{dirOf(row.file)}</span>
-                            <span className="change-combo-stats">
-                              {row.added > 0 && <span className="add">+{row.added}</span>}
-                              {row.deleted > 0 && <span className="del">-{row.deleted}</span>}
-                            </span>
+                            全部拒绝
                           </button>
                           <button
                             type="button"
-                            className="change-combo-more"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              openChangeRowMenu(event, row);
-                            }}
-                            title="同意 / 拒绝"
-                            aria-label={`${baseName(row.file)} 更多操作`}
+                            className="btn-primary sm"
+                            onClick={() => void acceptAllChangeRows()}
                           >
-                            <Icon name="more" size={12} />
+                            全部保留
                           </button>
                         </div>
-                      ))}
-                    </div>
+                      </div>
+                    </>
                   )}
                 </div>
               )}
@@ -6419,7 +7194,7 @@ export default function App() {
                         data-state={canSend ? 'ready' : 'default'}
                         onClick={() => void send()}
                         disabled={!canSend}
-                        title={reviewLocked ? tr('review.locked') : canSend ? '发送 (Enter)' : '输入内容后可发送'}
+                        title={canSend ? '发送 (Enter)' : '输入内容后可发送'}
                         aria-label={canSend ? '发送消息' : '请输入内容后发送'}
                       >
                         <Icon name="send" size={14} />
@@ -6431,6 +7206,7 @@ export default function App() {
               <div className="composer-foot">{tr('composer.footer')}</div>
             </div>
           </aside>
+          </>
         )}
       </div>
 

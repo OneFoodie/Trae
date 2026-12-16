@@ -152,7 +152,7 @@ export function resolveRuntimeDeps(opts: AgentRuntimeOptions): AgentRuntimeDeps 
     ...(opts.askUser ? { askUser: opts.askUser } : {}),
     policyMode: opts.policyMode ?? 'interactive',
     ...(opts.platform ? { platform: opts.platform } : {}),
-    maxSteps: opts.maxSteps ?? 12,
+    maxSteps: opts.maxSteps ?? 500,
     maxReplans: opts.maxReplans ?? 1,
     ...(opts.projectRules !== undefined ? { projectRules: opts.projectRules } : {}),
     ...(opts.projectMemory !== undefined ? { projectMemory: opts.projectMemory } : {}),

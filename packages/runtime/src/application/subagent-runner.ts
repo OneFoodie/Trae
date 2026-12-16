@@ -30,9 +30,18 @@ export interface SubagentRunnerDeps {
   policyMode?: PolicyMode;
   platform?: NodeJS.Platform;
   skills?: ReadonlyMap<string, LoadedSkill>;
-  /** F-21 子代理轨迹回调：步骤推进与工具调用结果。 */
+  /** F-21 子代理轨迹回调：步骤推进、思考流、工具开始/结果（用于在主消息列表展示内部执行过程）。 */
   onStep?: (step: number) => void;
-  onTool?: (info: { tool: string; ok: boolean; summary: string }) => void;
+  onThinking?: (delta: string) => void;
+  onToolStart?: (info: { callId: string; tool: string; input: Record<string, unknown> }) => void;
+  onTool?: (info: {
+    callId: string;
+    tool: string;
+    input: Record<string, unknown>;
+    ok: boolean;
+    summary: string;
+    changes?: ToolResult['changes'];
+  }) => void;
 }
 
 function errorToolResult(summary: string): ToolResult {
@@ -143,7 +152,8 @@ export async function runSubagent(
       const calls: ToolCall[] = [];
       let text = '';
       for await (const event of provider.infer({ messages, tools: specs, signal })) {
-        if (event.type === 'text') text += event.delta;
+        if (event.type === 'thinking') deps.onThinking?.(event.delta);
+        else if (event.type === 'text') text += event.delta;
         else if (event.type === 'tool_use') calls.push(event.call);
       }
       if (text.length > 0 || calls.length > 0) {
@@ -153,11 +163,21 @@ export async function runSubagent(
       }
       finalText = text;
       if (calls.length === 0) break;
+      for (const call of calls) {
+        deps.onToolStart?.({ callId: call.callId, tool: call.tool, input: call.input });
+      }
       const results = await Promise.all(
         calls.map(async (call) => ({ call, result: await executeCall(call) })),
       );
       for (const { call, result } of results) {
-        deps.onTool?.({ tool: call.tool, ok: result.ok, summary: result.summary });
+        deps.onTool?.({
+          callId: call.callId,
+          tool: call.tool,
+          input: call.input,
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.changes ? { changes: result.changes } : {}),
+        });
         messages.push({
           role: 'tool',
           toolCallId: call.callId,

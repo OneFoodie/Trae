@@ -55,6 +55,31 @@ export async function handleSessionRoutes(
     return true;
   }
 
+  if (req.method === 'GET' && pathname === '/api/sessions/events') {
+    const id = (url.searchParams.get('id') ?? '').trim();
+    if (!isValidSessionId(id)) {
+      sendJson(res, 400, { error: '非法会话 ID' });
+      return true;
+    }
+    const meta = id === ctx.getSessionId() ? ctx.getActiveMeta() : await ctx.sessions.get(id);
+    if (!meta || path.resolve(meta.workspaceRoot) !== path.resolve(ctx.workspaceRoot)) {
+      sendJson(res, 404, { error: '会话不存在' });
+      return true;
+    }
+    const beforeRaw = Number(url.searchParams.get('beforeSeq') ?? 0);
+    const beforeSeq =
+      Number.isFinite(beforeRaw) && beforeRaw > 0 ? Math.floor(beforeRaw) : Number.MAX_SAFE_INTEGER;
+    const limitRaw = Number(url.searchParams.get('limit') ?? 2000);
+    const limit = Math.min(5000, Math.max(1, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 2000));
+    const all = await ctx.sessions.readEvents(id);
+    const filtered = all.filter(
+      (event) => typeof event.seq === 'number' && event.seq < beforeSeq,
+    );
+    const events = filtered.slice(-limit);
+    sendJson(res, 200, { ok: true, events, hasMore: filtered.length > events.length });
+    return true;
+  }
+
   if (req.method === 'POST' && pathname === '/api/sessions') {
     if (ctx.isSwitchingSession()) {
       sendJson(res, 409, { error: '会话切换中，请稍候' });
