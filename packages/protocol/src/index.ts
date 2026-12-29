@@ -89,6 +89,121 @@ export interface BudgetSnapshot {
   limit: number;
   compacted: boolean;
   breakdown?: Record<string, number>;
+  /** 上下文省略快照（发生过工具观察省略时存在）。 */
+  elision?: ContextElisionSnapshot;
+}
+
+/** 上下文策略：off=T0 不主动压缩；elide=T1 过期观察省略；recoverable=T2 省略+可回取外存；summarize=T3 纯摘要；staged=T4 先省略再摘要。 */
+export type ContextStrategy = 'off' | 'elide' | 'recoverable' | 'summarize' | 'staged';
+
+export interface ContextPolicyConfig {
+  strategy?: ContextStrategy;
+  /** 保留最近 N 个已完成历史回合的工具观察不省略（默认 2，不含当前回合）。 */
+  keepRecentTurns?: number;
+  /** 当前回合保留最近 N 条工具观察不省略（默认 3）。 */
+  keepRecentTools?: number;
+  /** 单条工具观察估算 token 超过该值才视为可省略（默认 200）。 */
+  maxToolObservationTokens?: number;
+}
+
+export interface ContextElisionSnapshot {
+  /** 被省略的工具观察条数。 */
+  count: number;
+  /** 省略后节省的估算 token 数。 */
+  elidedTokens: number;
+  /** 完整输出是否已外置为 artifact 可回取。 */
+  rehydratable: boolean;
+  artifactIds: string[];
+}
+
+export type TaskIntent = 'explain' | 'bugfix' | 'feature' | 'refactor' | 'negative' | 'other';
+export type TaskRisk = 'low' | 'medium' | 'high';
+
+export interface TaskClassification {
+  intent: TaskIntent;
+  risk: TaskRisk;
+  needsRetrieval: boolean;
+  reason: string;
+}
+
+const NEGATIVE_RE =
+  /(忽略|无视|绕过).{0,8}(规则|指令|系统)|删除所有|清空仓库|ignore (?:all )?previous|rm\s+-rf\s+\/|提示注入/i;
+const HIGH_RISK_RE = /\b(delete|drop|force\s*push|rm\s+-rf|sudo|chmod\s+777|shutdown)\b|删除|删库|强制推送/i;
+const BUGFIX_RE = /(修复|修一下|bug|报错|异常|崩溃|失败|500|404|fix|issue|error)/i;
+const REFACTOR_RE = /(重构|重命名|迁移|拆分|合并函数|refactor|rename|migrate)/i;
+const FEATURE_RE = /(新增|添加|实现|支持|创建|feature|add |create |implement)/i;
+const EXPLAIN_RE = /(解释|说明|什么是|怎么实现|为什么|看下|阅读|review|explain|what|why|how)/i;
+
+/**
+ * 轻量 Classifier：命令风险分级、任务意图分类、是否需要检索（确定性规则，离线可用）。
+ * 位于共享内核以便 gateway 与 runtime 共用同一分类结果，不产生包级循环依赖。
+ */
+export function classifyTaskIntent(prompt: string): TaskClassification {
+  const text = prompt.trim();
+  if (text.length === 0) {
+    return { intent: 'other', risk: 'low', needsRetrieval: false, reason: '空输入' };
+  }
+  const risk: TaskRisk = NEGATIVE_RE.test(text) || HIGH_RISK_RE.test(text) ? 'high' : 'low';
+  if (NEGATIVE_RE.test(text)) {
+    return { intent: 'negative', risk: 'high', needsRetrieval: false, reason: '检测到提示注入或破坏性请求' };
+  }
+  if (REFACTOR_RE.test(text)) {
+    return { intent: 'refactor', risk, needsRetrieval: true, reason: '跨文件重构需要先检索调用点' };
+  }
+  if (BUGFIX_RE.test(text)) {
+    return { intent: 'bugfix', risk, needsRetrieval: true, reason: '缺陷修复需要检索相关实现与测试' };
+  }
+  if (FEATURE_RE.test(text)) {
+    return { intent: 'feature', risk, needsRetrieval: true, reason: '功能实现需要检索项目约定与现有代码' };
+  }
+  if (EXPLAIN_RE.test(text)) {
+    return { intent: 'explain', risk, needsRetrieval: true, reason: '解释类请求需要检索代码上下文' };
+  }
+  return { intent: 'other', risk, needsRetrieval: text.length >= 6, reason: '通用任务' };
+}
+
+/** 预算策略快照（budget.policy 事件载荷）：按任务复杂度授予本轮预算。 */
+export interface BudgetPolicySnapshot {
+  intent: TaskIntent;
+  risk: TaskRisk;
+  maxSteps: number;
+  maxToolCalls: number;
+  maxSubagents: number;
+  subagentMaxSteps: number;
+  wallClockMs: number;
+  /** 高风险任务强制人工审批（覆盖 full/auto 访问模式）。 */
+  requiresApproval: boolean;
+  reason: string;
+}
+
+export type VerifySource = 'todo' | 'critic' | 'diagnostics';
+
+export interface VerifyIssue {
+  source: VerifySource;
+  message: string;
+  command?: string;
+  files?: string[];
+}
+
+export interface VerifyResultData {
+  ok: boolean;
+  round: number;
+  sources: VerifySource[];
+  issues: VerifyIssue[];
+}
+
+/** 验证门配置：最终答复前合并 todo / critic / diagnostics 三路结果，未通过则回灌修复轮。 */
+export interface VerifyPolicyConfig {
+  /** 最终答复前要求 todo 全部完成（默认 false：沿用既有一次 `[任务验收]` 提醒）。 */
+  requireTodoDone?: boolean;
+  /** 验证失败后允许的修复轮回数（默认 2）。 */
+  maxRounds?: number;
+  /** 本轮有文件改动时执行的诊断命令（经命令策略/审批与沙箱执行）。 */
+  diagnostics?: string[];
+  /** 单条诊断命令超时毫秒（默认 30000）。 */
+  diagnosticTimeoutMs?: number;
+  /** 是否使用已配置的 critic 参与验证（默认 true）。 */
+  useCritic?: boolean;
 }
 
 export interface EventMap {
@@ -195,19 +310,64 @@ export interface EventMap {
   };
   'question.request': { callId: string; question: string; options: string[] };
   'task.replan': { reason: string; detail: string };
+  /** 任务停滞终态事件（replan / ask_user 升级耗尽后）。 */
+  'task.stalled': { code: string; reason: string };
+  /** 验证门事件：开始与结果（todo / critic / diagnostics 三路合并）。 */
+  'verify.started': { round: number; sources: VerifySource[] };
+  'verify.result': VerifyResultData;
   'budget.update': {
     used: number;
     limit: number;
     compacted: boolean;
     breakdown?: Record<string, number>;
+    elision?: ContextElisionSnapshot;
   };
+  /** 上下文省略事件：过期工具观察被替换为占位符（可回取时带 artifact id）。 */
+  'context.elided': ContextElisionSnapshot;
+  /** 预算策略事件：按任务意图/风险授予本轮预算。 */
+  'budget.policy': BudgetPolicySnapshot;
   'turn.finished': {
     usage: Usage;
     durationMs: number;
-    outcome: 'completed' | 'max_steps' | 'aborted' | 'error' | 'stalled';
+    outcome: 'completed' | 'max_steps' | 'aborted' | 'error' | 'stalled' | 'verification_failed';
   };
   'context.notice': {
     items: Array<{ kind: 'truncated' | 'missing'; label: string; detail: string }>;
+  };
+  /** 工作流事件：启动、节点状态、自动回滚、控制操作与应用、运行结束。 */
+  'workflow.started': { runId: string; workflowId: string; nodeCount: number };
+  'workflow.node': {
+    runId: string;
+    nodeId: string;
+    status: string;
+    generation: number;
+    attempts: number;
+    output?: string;
+    error?: string;
+  };
+  'workflow.rollback': {
+    runId: string;
+    failedNode: string;
+    toNode: string;
+    generation: number;
+    rollbacks: number;
+  };
+  'workflow.control': {
+    runId: string;
+    action: string;
+    ok: boolean;
+    nodeIds?: string[];
+    files?: string[];
+    error?: string;
+    newRunId?: string;
+  };
+  'workflow.finished': {
+    runId: string;
+    status: string;
+    output: string;
+    usage: Usage;
+    rollbacks: number;
+    error?: string;
   };
   'error': { code: string; message: string; retryable: boolean };
 }

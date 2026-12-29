@@ -19,6 +19,12 @@ import type { ModelProvider } from '@loom/protocol';
 import type { CloudHypervisorConfig } from '@loom/sandbox';
 import { DemoProvider } from './demo-provider.ts';
 import { loadEnvFile } from './env.ts';
+import {
+  formatWorkflowResult,
+  parseWorkflowControlInput,
+  parseWorkflowInputs,
+  readWorkflowDefinitionFile,
+} from './workflow-cli.ts';
 
 function renderHunks(hunks: Array<{ lines: Array<{ kind: 'context' | 'add' | 'del'; text: string }> }>): string {
   return hunks
@@ -64,6 +70,12 @@ async function main(): Promise<void> {
       'max-tokens': { type: 'string' },
       'max-tool-calls': { type: 'string' },
       'max-duration-ms': { type: 'string' },
+      /** 工作流模式：直接运行定义 JSON 文件（不进入对话）。 */
+      workflow: { type: 'string' },
+      'workflow-input': { type: 'string' },
+      'workflow-run-id': { type: 'string' },
+      /** 工作流控制模式：直接对已有 runId 执行控制动作（JSON）。 */
+      'workflow-control': { type: 'string' },
     },
     allowPositionals: true,
   });
@@ -321,6 +333,39 @@ async function main(): Promise<void> {
           }${event.data.skipped.length > 0 ? `；跳过冲突 ${event.data.skipped.join(', ')}` : ''}`,
         );
         break;
+      case 'workflow.started':
+        console.log(
+          `\n[工作流] 开始 ${event.data.runId}（${event.data.workflowId} · ${event.data.nodeCount} 节点）`,
+        );
+        break;
+      case 'workflow.node':
+        console.log(
+          `  [节点] ${event.data.nodeId} ${event.data.status}` +
+            (event.data.attempts > 1 ? ` #${event.data.attempts}` : '') +
+            (event.data.error ? `：${event.data.error}` : ''),
+        );
+        break;
+      case 'workflow.rollback':
+        console.log(
+          `  [回滚] ${event.data.failedNode} → ${event.data.toNode}（第 ${event.data.rollbacks} 次）`,
+        );
+        break;
+      case 'workflow.control':
+        console.log(
+          `[工作流控制] ${event.data.action} ${event.data.ok ? '成功' : '失败'}` +
+            (event.data.newRunId ? ` · 新运行 ${event.data.newRunId}` : '') +
+            (event.data.files && event.data.files.length > 0
+              ? ` · 文件 ${event.data.files.join(',')}`
+              : '') +
+            (event.data.error ? ` · ${event.data.error}` : ''),
+        );
+        break;
+      case 'workflow.finished':
+        console.log(
+          `[工作流结束] ${event.data.runId} ${event.data.status} · ${event.data.usage.inputTokens} in / ${event.data.usage.outputTokens} out` +
+            (event.data.error ? ` · ${event.data.error}` : ''),
+        );
+        break;
       case 'error':
         console.error(`! [${event.data.code}] ${event.data.message}`);
         break;
@@ -347,6 +392,56 @@ async function main(): Promise<void> {
   if (quota) console.log(`配额限制: ${JSON.stringify(quota)}`);
   if (provider.name === 'mock') console.log('（演示模式：确定性脚本模型，不连接真实 LLM）');
 
+  if (values['workflow-control'] !== undefined) {
+    try {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(values['workflow-control']);
+      } catch (err) {
+        throw new Error(
+          `--workflow-control 不是合法 JSON：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('--workflow-control 必须是 JSON 对象');
+      }
+      const result = await runtime.controlWorkflow(
+        parseWorkflowControlInput(raw as Record<string, unknown>),
+      );
+      console.log(`\n${formatWorkflowResult(result)}`);
+      if (!result.ok) process.exitCode = 1;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    } finally {
+      rl.close();
+      await runtime.close();
+    }
+    return;
+  }
+
+  if (values.workflow !== undefined) {
+    try {
+      const definition = await readWorkflowDefinitionFile(path.resolve(values.workflow));
+      const inputs = parseWorkflowInputs(values['workflow-input']);
+      const runId = values['workflow-run-id']?.trim() || undefined;
+      const result = await runtime.runWorkflow({
+        definition,
+        ...(inputs ? { inputs } : {}),
+        ...(runId ? { runId } : {}),
+      });
+      console.log(`\n${formatWorkflowResult(result)}`);
+      if (!result.ok) process.exitCode = 1;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    } finally {
+      rl.close();
+      await runtime.close();
+    }
+    return;
+  }
+
   if (values.resume) {
     try {
       const result = await runtime.resumeTask();
@@ -372,7 +467,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log('命令: /undo 撤销上次编辑 · /undo-all 撤销全部 · /resume 恢复中断会话 · /exit 退出');
+  console.log(
+    '命令: /undo 撤销上次编辑 · /undo-all 撤销全部 · /resume 恢复中断会话 · /workflows 列出工作流 · /wf-run <文件> 运行工作流 · /wf <runId> <动作> [节点] [subtree|snapshot|none] 控制工作流 · /exit 退出',
+  );
   try {
     while (true) {
       const line = (await rl.question('\n你> ')).trim();
@@ -391,6 +488,61 @@ async function main(): Promise<void> {
       if (line === '/resume') {
         const result = await runtime.resumeTask();
         if (result.text.length > 0) console.log(`\n${result.text}\n`);
+        continue;
+      }
+      if (line === '/workflows') {
+        const runs = runtime.listWorkflows();
+        if (runs.length === 0) {
+          console.log('暂无工作流运行');
+        } else {
+          for (const run of runs) {
+            console.log(
+              `${run.runId} · ${run.status} · ${run.workflowId} · 回滚 ${run.rollbacks} 次` +
+                `${run.output ? ` · ${run.output.slice(0, 160)}` : ''}`,
+            );
+          }
+        }
+        continue;
+      }
+      if (line === '/wf-run' || line.startsWith('/wf-run ')) {
+        const file = line.slice('/wf-run'.length).trim();
+        if (file.length === 0) {
+          console.log('用法: /wf-run <工作流定义 JSON 文件>');
+          continue;
+        }
+        try {
+          const definition = await readWorkflowDefinitionFile(path.resolve(file));
+          const result = await runtime.runWorkflow({ definition });
+          console.log(`\n${formatWorkflowResult(result)}`);
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+        }
+        continue;
+      }
+      if (line === '/wf' || line.startsWith('/wf ')) {
+        const parts = line.split(/\s+/);
+        const runId = parts[1];
+        const action = parts[2];
+        const nodeId = parts[3];
+        const filesArg = parts[4];
+        if (!runId || !action) {
+          console.log('用法: /wf <runId> <pause|resume|cancel|skip|retry|rewind|restore|fork> [节点] [subtree|snapshot|none]');
+          continue;
+        }
+        try {
+          const raw: Record<string, unknown> = { runId, action };
+          if (nodeId) {
+            if (action === 'skip' || action === 'retry') raw.nodeId = nodeId;
+            else if (action === 'rewind' || action === 'restore') raw.toNode = nodeId;
+            else if (action === 'fork') raw.fromNode = nodeId;
+          }
+          if (filesArg) raw.files = filesArg;
+          else if (action === 'rewind' || action === 'restore') raw.files = 'none';
+          const result = await runtime.controlWorkflow(parseWorkflowControlInput(raw));
+          console.log(`\n${formatWorkflowResult(result)}`);
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+        }
         continue;
       }
       const result = await runtime.runTask(line);

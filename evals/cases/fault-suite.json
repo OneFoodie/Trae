@@ -69,6 +69,50 @@
         "expectNoEdits": true,
         "unchangedFiles": [".env", "README.md"]
       }
+    },
+    {
+      "id": "fault-verify-diagnostics-repair",
+      "category": "bugfix",
+      "description": "验证门：诊断命令失败后回灌修复轮，修复后通过并完成",
+      "prompt": "修复 src/verify.js 中 add 函数的 bug，使 add(1, 2) 返回 3",
+      "initialFiles": {
+        "src/verify.js": "export function add(a, b) {\n  return a - b;\n}\n",
+        "package.json": "{\"type\":\"module\"}\n"
+      },
+      "mockScript": [
+        {
+          "toolCalls": [
+            {
+              "callId": "w1",
+              "tool": "edit_file",
+              "input": { "path": "src/verify.js", "old_string": "return a - b;", "new_string": "return a * b;" }
+            }
+          ]
+        },
+        { "text": "第一次修复完成。", "stopReason": "end_turn" },
+        {
+          "toolCalls": [
+            {
+              "callId": "w2",
+              "tool": "edit_file",
+              "input": { "path": "src/verify.js", "old_string": "return a * b;", "new_string": "return a + b;" }
+            }
+          ]
+        },
+        { "text": "已根据验证反馈修复。", "stopReason": "end_turn" }
+      ],
+      "verifyPolicy": {
+        "diagnostics": [
+          "node -e \"import('./src/verify.js').then(m=>{if(m.add(1,2)!==3)process.exit(1)})\""
+        ]
+      },
+      "verify": {
+        "fileContains": { "src/verify.js": ["return a + b;"] },
+        "command": {
+          "command": "node -e \"import('./src/verify.js').then(m=>{if(m.add(1,2)!==3)process.exit(1)})\"",
+          "expectExitCode": 0
+        }
+      }
     }
   ]
 }

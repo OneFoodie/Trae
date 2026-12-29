@@ -30,6 +30,8 @@ export interface SubagentRunnerDeps {
   policyMode?: PolicyMode;
   platform?: NodeJS.Platform;
   skills?: ReadonlyMap<string, LoadedSkill>;
+  /** 影子仓库归因标签：透传到子代理工具上下文，用于按节点回退文件。 */
+  patchTags?: readonly string[];
   /** F-21 子代理轨迹回调：步骤推进、思考流、工具开始/结果（用于在主消息列表展示内部执行过程）。 */
   onStep?: (step: number) => void;
   onThinking?: (delta: string) => void;
@@ -69,7 +71,14 @@ export async function runSubagent(
   const general = profile.mode !== 'readonly';
   const maxSteps = Math.min(8, Math.max(1, input.maxSteps ?? (general ? 6 : 4)));
   const provider = deps.subagentProvider ?? deps.provider;
-  const excluded = new Set(['spawn_agent', 'ask_user', 'tool_search', 'mcp_call']);
+  const excluded = new Set([
+    'spawn_agent',
+    'ask_user',
+    'tool_search',
+    'mcp_call',
+    'run_workflow',
+    'workflow_control',
+  ]);
   const defs = deps.registry.all().filter((def) => {
     if (excluded.has(def.name)) return false;
     if (def.name === 'skill' && !deps.skills) return false;
@@ -104,6 +113,7 @@ export async function runSubagent(
         }
       : {}),
     signal,
+    ...(deps.patchTags && deps.patchTags.length > 0 ? { patchTags: deps.patchTags } : {}),
   };
   const executeCall = async (call: ToolCall): Promise<ToolResult> => {
     if (!allowed.has(call.tool)) {

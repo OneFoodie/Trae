@@ -3,7 +3,15 @@ import type { FileEditSummary } from '@loom/protocol';
 import type { ReadTextResult, Workspace } from '@loom/sandbox';
 import { computeHunks } from '../domain/diff.ts';
 import { PatchError } from '../domain/errors.ts';
-import type { UndoAllResult, UndoResult } from '../domain/patch-types.ts';
+import type {
+  RawFileChange,
+  ShadowRecordMeta,
+  ShadowSnapshot,
+  UndoAllResult,
+  UndoPreview,
+  UndoResult,
+  UndoSetResult,
+} from '../domain/patch-types.ts';
 import { applyTextEdits, type TextEdit } from '../domain/text-edit.ts';
 import { applyHunksToContent, parseUnifiedDiff } from '../domain/unified-diff.ts';
 import type {
@@ -23,7 +31,7 @@ export interface PatchEngineDeps {
   denyPaths?: (relPath: string) => boolean;
 }
 
-export interface PatchMeta {
+export interface PatchMeta extends ShadowRecordMeta {
   toolCallId?: string;
 }
 
@@ -92,7 +100,7 @@ export class PatchEngineCore {
       return { change: { path: rel, beforeHash, afterHash, hunks }, created: false };
     }
     const outRaw = existing ? toOriginalEol(normalized, existing.originalEol) : normalized;
-    const checkpointId = this.shadow.record(meta.toolCallId ?? 'write_file', [
+    const checkpointId = this.recordShadow(meta, meta.toolCallId ?? 'write_file', [
       {
         path: rel,
         beforeRaw: existing ? existing.rawText : null,
@@ -133,7 +141,7 @@ export class PatchEngineCore {
     const beforeHash = this.hash('');
     const afterHash = this.hash(normalized);
     const hunks = computeHunks('', normalized);
-    const checkpointId = this.shadow.record(meta.toolCallId ?? 'write_file', [
+    const checkpointId = this.recordShadow(meta, meta.toolCallId ?? 'write_file', [
       { path: rel, beforeRaw: null, afterRaw: normalized, beforeHash, afterHash },
     ]);
     try {
@@ -162,7 +170,7 @@ export class PatchEngineCore {
     const beforeHash = this.hash(file.text);
     const afterHash = this.hash('');
     const hunks = computeHunks(file.text, '');
-    const checkpointId = this.shadow.record(meta.toolCallId ?? 'delete_file', [
+    const checkpointId = this.recordShadow(meta, meta.toolCallId ?? 'delete_file', [
       { path: file.relPath, beforeRaw: file.rawText, afterRaw: null, beforeHash, afterHash },
     ]);
     try {
@@ -212,7 +220,7 @@ export class PatchEngineCore {
     const afterHash = this.hash(applied.content);
     const outRaw = toOriginalEol(applied.content, originalEol);
     const hunks = computeHunks(fileText, applied.content);
-    const checkpointId = this.shadow.record(meta.toolCallId ?? 'reject_hunk', [
+    const checkpointId = this.recordShadow(meta, meta.toolCallId ?? 'reject_hunk', [
       { path: relPath, beforeRaw: rawText, afterRaw: outRaw, beforeHash, afterHash },
     ]);
     const absPath = path.join(this.workspace.root, ...relPath.split('/'));
@@ -239,7 +247,7 @@ export class PatchEngineCore {
     const afterHash = this.hash(result.content);
     const outRaw = toOriginalEol(result.content, file.originalEol);
     const hunks = computeHunks(file.text, result.content);
-    const checkpointId = this.shadow.record(meta.toolCallId ?? 'edit_file', [
+    const checkpointId = this.recordShadow(meta, meta.toolCallId ?? 'edit_file', [
       { path: file.relPath, beforeRaw: file.rawText, afterRaw: outRaw, beforeHash, afterHash },
     ]);
     try {
@@ -272,7 +280,8 @@ export class PatchEngineCore {
       });
     }
 
-    const checkpointId = this.shadow.record(
+    const checkpointId = this.recordShadow(
+      meta,
       meta.toolCallId ?? 'apply_patch',
       prepared.map((item) => ({
         path: item.file.relPath,
@@ -315,6 +324,45 @@ export class PatchEngineCore {
 
   undoAll(): UndoAllResult {
     return this.shadow.undoAll();
+  }
+
+  /** 按归因标签（如 `runId:nodeId:attempt`）查找检查点 id。 */
+  findByTag(tag: string): string[] {
+    return this.shadow.findByTag(tag);
+  }
+
+  /** 预演批量撤销：不写文件，报告将恢复文件和冲突文件。 */
+  previewUndo(checkpointIds: readonly string[]): UndoPreview {
+    return this.shadow.previewUndo(checkpointIds);
+  }
+
+  /** 批量撤销给定检查点集合：任一冲突则原子失败，不写任何文件。 */
+  undoSet(checkpointIds: readonly string[]): UndoSetResult {
+    return this.shadow.undoSet(checkpointIds);
+  }
+
+  /** 当前已记录的最大检查点序号。 */
+  currentSnapshotSeq(): number {
+    return this.shadow.currentSeq();
+  }
+
+  snapshotAt(seq: number): ShadowSnapshot {
+    return this.shadow.snapshotAt(seq);
+  }
+
+  previewRestoreSnapshot(seq: number): UndoPreview {
+    return this.shadow.previewRestoreSnapshot(seq);
+  }
+
+  restoreSnapshot(seq: number): UndoSetResult {
+    return this.shadow.restoreSnapshot(seq);
+  }
+
+  private recordShadow(meta: PatchMeta, toolCallId: string, changes: RawFileChange[]): string | null {
+    return this.shadow.record(toolCallId, changes, {
+      ...(meta.tags ? { tags: meta.tags } : {}),
+      ...(meta.label ? { label: meta.label } : {}),
+    });
   }
 
   private async assertSyntax(relPath: string, content: string): Promise<void> {

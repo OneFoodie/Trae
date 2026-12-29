@@ -104,7 +104,8 @@ type CardKind =
   | 'summary'
   | 'plan'
   | 'notice'
-  | 'subagent';
+  | 'subagent'
+  | 'workflow';
 
 interface UiCard {
   key: string;
@@ -145,6 +146,18 @@ interface UiCard {
     errorMessage?: string;
     emptyReply: boolean;
   };
+  workflowRunId?: string;
+  workflowId?: string;
+  workflowStatus?: string;
+  workflowNodes?: Array<{
+    id: string;
+    status: string;
+    generation?: number;
+    attempts?: number;
+    output?: string;
+    error?: string;
+  }>;
+  workflowNotes?: string[];
 }
 
 type SidebarTab = 'explorer' | 'search' | 'git' | 'sessions';
@@ -603,6 +616,8 @@ function outcomeLabel(outcome?: string): string {
       return '达到轮次上限';
     case 'stalled':
       return '任务停滞';
+    case 'verification_failed':
+      return '验证未通过';
     case 'error':
       return '失败';
     default:
@@ -1071,6 +1086,141 @@ function projectEvent(state: CardProjector, ev: LoomEvent): void {
         conflicts: Array.isArray(d.conflicts) ? (d.conflicts as unknown[]).map(String) : [],
       });
       break;
+    case 'workflow.started': {
+      closeStreams(state);
+      const runId = String(d.runId ?? '');
+      const workflowId = String(d.workflowId ?? '');
+      const card: UiCard = {
+        key: `wf-${runId}-${i}`,
+        kind: 'workflow',
+        workflowRunId: runId,
+        workflowId,
+        title: `工作流 · ${workflowId || runId}`,
+        text: `${String(d.nodeCount ?? 0)} 个节点`,
+        workflowNodes: [],
+        workflowNotes: [],
+      };
+      const existing = cards.findIndex(
+        (item) => item.kind === 'workflow' && item.workflowRunId === runId,
+      );
+      if (existing >= 0) cards[existing] = card;
+      else push(card);
+      break;
+    }
+    case 'workflow.node': {
+      const runId = String(d.runId ?? '');
+      let idx = cards.findIndex(
+        (item) => item.kind === 'workflow' && item.workflowRunId === runId,
+      );
+      if (idx < 0) {
+        idx = push({
+          key: `wf-${runId}-${i}`,
+          kind: 'workflow',
+          workflowRunId: runId,
+          workflowId: '',
+          title: `工作流 · ${runId}`,
+          text: '',
+          workflowNodes: [],
+          workflowNotes: [],
+        });
+      }
+      const card = cards[idx]!;
+      const nodeId = String(d.nodeId ?? '');
+      const node = {
+        id: nodeId,
+        status: String(d.status ?? ''),
+        ...(typeof d.generation === 'number' ? { generation: d.generation } : {}),
+        ...(typeof d.attempts === 'number' ? { attempts: d.attempts } : {}),
+        ...(d.output !== undefined ? { output: String(d.output) } : {}),
+        ...(d.error !== undefined ? { error: String(d.error) } : {}),
+      };
+      const existingNodes = card.workflowNodes ?? [];
+      const nodeIdx = existingNodes.findIndex((item) => item.id === nodeId);
+      const nextNodes =
+        nodeIdx >= 0
+          ? existingNodes.map((item, index) => (index === nodeIdx ? { ...item, ...node } : item))
+          : [...existingNodes, node];
+      cards[idx] = { ...card, workflowNodes: nextNodes };
+      break;
+    }
+    case 'workflow.rollback': {
+      const runId = String(d.runId ?? '');
+      let idx = cards.findIndex(
+        (item) => item.kind === 'workflow' && item.workflowRunId === runId,
+      );
+      if (idx < 0) {
+        idx = push({
+          key: `wf-${runId}-${i}`,
+          kind: 'workflow',
+          workflowRunId: runId,
+          workflowId: '',
+          title: `工作流 · ${runId}`,
+          text: '',
+          workflowNodes: [],
+          workflowNotes: [],
+        });
+      }
+      const card = cards[idx]!;
+      const note = `自动回滚：${String(d.failedNode ?? '')} → ${String(d.toNode ?? '')}（第 ${String(d.rollbacks ?? 0)} 次）`;
+      cards[idx] = { ...card, workflowNotes: [...(card.workflowNotes ?? []), note] };
+      break;
+    }
+    case 'workflow.control': {
+      const runId = String(d.runId ?? '');
+      let idx = cards.findIndex(
+        (item) => item.kind === 'workflow' && item.workflowRunId === runId,
+      );
+      if (idx < 0) {
+        idx = push({
+          key: `wf-${runId}-${i}`,
+          kind: 'workflow',
+          workflowRunId: runId,
+          workflowId: '',
+          title: `工作流 · ${runId}`,
+          text: '',
+          workflowNodes: [],
+          workflowNotes: [],
+        });
+      }
+      const card = cards[idx]!;
+      const files = Array.isArray(d.files) ? (d.files as unknown[]).map(String) : [];
+      const note =
+        `控制 ${String(d.action ?? '')} ${d.ok === true ? '成功' : '失败'}` +
+        (typeof d.newRunId === 'string' && d.newRunId ? ` · 新运行 ${d.newRunId}` : '') +
+        (files.length > 0 ? ` · 文件 ${files.join(', ')}` : '') +
+        (typeof d.error === 'string' && d.error ? ` · ${d.error}` : '');
+      cards[idx] = { ...card, workflowNotes: [...(card.workflowNotes ?? []), note] };
+      break;
+    }
+    case 'workflow.finished': {
+      const runId = String(d.runId ?? '');
+      let idx = cards.findIndex(
+        (item) => item.kind === 'workflow' && item.workflowRunId === runId,
+      );
+      if (idx < 0) {
+        idx = push({
+          key: `wf-${runId}-${i}`,
+          kind: 'workflow',
+          workflowRunId: runId,
+          workflowId: '',
+          title: `工作流 · ${runId}`,
+          text: '',
+          workflowNodes: [],
+          workflowNotes: [],
+        });
+      }
+      const card = cards[idx]!;
+      const status = String(d.status ?? '');
+      const output = typeof d.output === 'string' ? d.output : '';
+      const error = typeof d.error === 'string' ? d.error : '';
+      cards[idx] = {
+        ...card,
+        ok: status === 'succeeded',
+        workflowStatus: status,
+        text: output || error || card.text || '',
+      };
+      break;
+    }
     case 'approval.fallback':
       closeStreams(state);
       push({
@@ -5410,6 +5560,55 @@ export default function App() {
           text={thinkingText}
           live={live}
         />
+      );
+    }
+    if (card.kind === 'workflow') {
+      const nodes = card.workflowNodes ?? [];
+      const notes = card.workflowNotes ?? [];
+      return (
+        <div
+          key={card.key}
+          className={`sys-card subagent-card workflow-card ${card.ok === false ? 'error' : card.ok === true ? 'ok' : ''}`}
+        >
+          <Icon name="blocks" size={13} />
+          <div>
+            <div className="sys-title">
+              {card.title ?? `工作流 · ${card.workflowId ?? card.workflowRunId ?? ''}`}
+              {card.workflowStatus
+                ? ` · ${card.workflowStatus}`
+                : card.ok === undefined
+                  ? ' · 运行中'
+                  : ''}
+            </div>
+            {nodes.length > 0 && (
+              <details className="subagent-trace">
+                <summary>工作流节点（{nodes.length}）</summary>
+                {nodes.map((node) => (
+                  <div
+                    key={node.id}
+                    className={`subagent-tool ${node.status === 'failed' ? 'fail' : node.status === 'succeeded' ? 'ok' : ''}`}
+                  >
+                    {node.status} · {node.id}
+                    {typeof node.attempts === 'number' && node.attempts > 1
+                      ? ` · 第${node.attempts}次`
+                      : ''}
+                    {node.error
+                      ? ` · ${node.error}`
+                      : node.output
+                        ? ` · ${node.output.slice(0, 160)}`
+                        : ''}
+                  </div>
+                ))}
+              </details>
+            )}
+            {notes.map((note, index) => (
+              <div key={index} className="sys-detail">
+                {note}
+              </div>
+            ))}
+            {card.text && <div className="sys-detail">{card.text}</div>}
+          </div>
+        </div>
       );
     }
     if (card.kind === 'subagent') {

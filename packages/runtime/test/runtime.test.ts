@@ -492,7 +492,7 @@ test('Provider 状态：不可用时发出离线事件，恢复后发健康状�
   });
 });
 
-test('Critic 触发：改动核心模块时执行审阅并发出 critic.review 事件', async () => {
+test('Critic 验证门：改动核心模块审阅未通过时回灌修复轮，轮次耗尽以 verification_failed 结束', async () => {
   await withRepo(async (root) => {
     await fs.mkdir(path.join(root, 'src'), { recursive: true });
     await fs.writeFile(path.join(root, 'src', 'auth.ts'), 'export function check() {\n  return true;\n}\n', 'utf8');
@@ -512,7 +512,7 @@ test('Critic 触发：改动核心模块时执行审阅并发出 critic.review �
     const runtime = new AgentRuntime({
       workspaceRoot: root,
       provider,
-      maxSteps: 3,
+      maxSteps: 4,
       retrieval: false,
       critic: async (input) => {
         criticInput = input;
@@ -520,7 +520,7 @@ test('Critic 触发：改动核心模块时执行审阅并发出 critic.review �
       },
     });
     const result = await runtime.runTask('修改鉴权');
-    assert.equal(result.outcome, 'completed');
+    assert.equal(result.outcome, 'verification_failed');
     assert.deepEqual(criticInput?.files, ['src/auth.ts']);
     const review = runtime.events.find((event) => event.type === 'critic.review');
     assert.ok(review);
@@ -530,6 +530,19 @@ test('Critic 触发：改动核心模块时执行审阅并发出 critic.review �
       issues: ['改动核心鉴权逻辑'],
       files: ['src/auth.ts'],
     });
+    const verifyResults = runtime.events.filter((event) => event.type === 'verify.result');
+    assert.equal(verifyResults.length, 3, '首次验证 + 2 轮修复回灌');
+    assert.ok(verifyResults.every((event) => event.type === 'verify.result' && event.data.ok === false));
+    assert.ok(
+      runtime.events.some(
+        (event) => event.type === 'task.replan' && event.data.reason === 'verification',
+      ),
+    );
+    assert.ok(
+      runtime.events.some(
+        (event) => event.type === 'error' && event.data.code === 'VERIFICATION_FAILED',
+      ),
+    );
   });
 });
 

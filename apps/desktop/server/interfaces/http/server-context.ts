@@ -7,7 +7,15 @@ import type {
   SessionState,
   TodoItem,
 } from '@loom/protocol';
-import type { AgentRuntime, ApprovalResult, RunTaskResult } from '@loom/runtime';
+import type {
+  AgentRuntime,
+  ApprovalResult,
+  RunTaskResult,
+  RunWorkflowInput,
+  WorkflowControlInput,
+  WorkflowRunSummary,
+  WorkflowToolResult,
+} from '@loom/runtime';
 import type { SandboxTier } from '@loom/sandbox';
 import type { GovernanceReport } from '../../domain/governance.ts';
 import type { GitDiffResult, GitStatusResult } from '../../domain/git.ts';
@@ -39,7 +47,14 @@ export interface WorkspaceSymbolDto {
   startLine: number;
 }
 
-export type TaskRunStatus = 'running' | 'completed' | 'error' | 'aborted' | 'stalled' | 'max_steps';
+export type TaskRunStatus =
+  | 'running'
+  | 'completed'
+  | 'error'
+  | 'aborted'
+  | 'stalled'
+  | 'max_steps'
+  | 'verification_failed';
 
 export interface TaskStatusDto {
   id: string;
@@ -56,6 +71,11 @@ export interface LaunchedTask {
   taskId: string;
   sessionId: string;
   completion: Promise<RunTaskResult>;
+}
+
+export interface LaunchedWorkflow {
+  runId: string;
+  completion: Promise<WorkflowToolResult>;
 }
 
 export interface UiStateSnapshot {
@@ -174,6 +194,13 @@ export interface UiHttpContext {
   }>;
   stopTask(sessionId?: string): void;
   listTasks(): TaskStatusDto[];
+  /** 启动工作流（runId 缺省自动生成；completion 在终态/暂停时结束）。 */
+  startWorkflow(input: RunWorkflowInput): LaunchedWorkflow;
+  /** 控制工作流：pause/resume/cancel/skip/retry/rewind/restore/fork。 */
+  controlWorkflow(input: WorkflowControlInput): Promise<WorkflowToolResult>;
+  /** 列出当前工作区的工作流运行摘要（含事件存储中持久化运行）。 */
+  listWorkflows(): WorkflowRunSummary[];
+  getWorkflowRun(runId: string): WorkflowRunSummary | undefined;
   compactContext(): Promise<{ compacted: boolean; budget: import('@loom/protocol').BudgetSnapshot }>;
   getGovernanceReport(): Promise<GovernanceReport>;
   readGitStatus(): Promise<GitStatusResult>;

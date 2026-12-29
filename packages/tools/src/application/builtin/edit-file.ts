@@ -37,7 +37,10 @@ export const editFileTool: ToolDef = {
           replaceAll: input.replace_all === true,
         },
       ],
-      { toolCallId: ctx.toolCallId },
+      {
+        toolCallId: ctx.toolCallId,
+        ...(ctx.patchTags && ctx.patchTags.length > 0 ? { tags: [...ctx.patchTags] } : {}),
+      },
     );
     const added = change.hunks.reduce(
       (sum, hunk) => sum + hunk.lines.filter((l) => l.kind === 'add').length,

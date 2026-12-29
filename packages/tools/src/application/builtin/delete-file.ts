@@ -25,7 +25,10 @@ export const deleteFileTool: ToolDef = {
     const rel = String(input.path ?? '').trim();
     if (rel.length === 0) throw new Error('path 不能为空');
     if (!ctx.patch) throw new Error('当前会话未配置 Patch 引擎');
-    const change = await ctx.patch.deleteFile(rel, { toolCallId: ctx.toolCallId });
+    const change = await ctx.patch.deleteFile(rel, {
+      toolCallId: ctx.toolCallId,
+      ...(ctx.patchTags && ctx.patchTags.length > 0 ? { tags: [...ctx.patchTags] } : {}),
+    });
     const removed = change.hunks.reduce(
       (sum, hunk) => sum + hunk.lines.filter((line) => line.kind === 'del').length,
       0,

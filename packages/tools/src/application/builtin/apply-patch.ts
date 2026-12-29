@@ -24,7 +24,10 @@ export const applyPatchTool: ToolDef = {
   async execute(input, ctx): Promise<ToolResult> {
     const startedAt = Date.now();
     if (!ctx.patch) throw new Error('当前会话未配置 Patch 引擎');
-    const changes = await ctx.patch.applyPatch(String(input.patch ?? ''), { toolCallId: ctx.toolCallId });
+    const changes = await ctx.patch.applyPatch(String(input.patch ?? ''), {
+      toolCallId: ctx.toolCallId,
+      ...(ctx.patchTags && ctx.patchTags.length > 0 ? { tags: [...ctx.patchTags] } : {}),
+    });
     const diffText = changes
       .flatMap((change) => [`# ${change.path}`, formatHunks(change.hunks)])
       .join('\n');

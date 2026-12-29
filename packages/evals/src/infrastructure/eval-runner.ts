@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ContextEngine } from '@loom/context';
 import { MockModelProvider } from '@loom/gateway';
 import type { ModelProvider } from '@loom/protocol';
 import { AgentRuntime } from '@loom/runtime';
@@ -34,11 +35,33 @@ export async function runCase(caseDef: EvalCase, opts: RunCaseOptions = {}): Pro
     const provider: ModelProvider =
       opts.providerFactory?.(caseDef) ??
       new MockModelProvider(caseDef.mockScript ?? [{ text: '（用例未提供脚本）', stopReason: 'end_turn' }]);
+    const needsCustomContext =
+      opts.contextStrategy !== undefined || opts.contextLimitTokens !== undefined;
     const runtime = new AgentRuntime({
       workspaceRoot: root,
       provider,
       sessionId: `eval-${caseDef.id}`,
       maxSteps: opts.maxSteps ?? 12,
+      ...(needsCustomContext
+        ? {
+            context: new ContextEngine({
+              ...(opts.contextLimitTokens !== undefined
+                ? { limitTokens: opts.contextLimitTokens }
+                : {}),
+              ...(opts.contextStrategy
+                ? { policy: { strategy: opts.contextStrategy } }
+                : {}),
+            }),
+          }
+        : {}),
+      ...(opts.retrieval !== undefined ? { retrieval: opts.retrieval } : {}),
+      // 用例声明验证门诊断命令时，评测环境自动放行审批（仅作用于该用例 runtime）。
+      ...(caseDef.verifyPolicy
+        ? {
+            verifyPolicy: caseDef.verifyPolicy,
+            approval: async () => ({ approved: true }),
+          }
+        : {}),
       ...(opts.promptVersion ? { promptVersion: opts.promptVersion } : {}),
     });
     const startedAt = Date.now();
@@ -123,6 +146,34 @@ export async function runCase(caseDef: EvalCase, opts: RunCaseOptions = {}): Pro
         passed: res.exitCode === expectedCode,
         detail: `exit=${res.exitCode ?? 'null'} (expected ${expectedCode})`,
       });
+    }
+    if (verify.events) {
+      const counts = new Map<string, number>();
+      for (const event of events) counts.set(event.type, (counts.get(event.type) ?? 0) + 1);
+      for (const expected of verify.events.include ?? []) {
+        const count = counts.get(expected) ?? 0;
+        checks.push({
+          name: `event:${expected}`,
+          passed: count > 0,
+          detail: count > 0 ? `出现 ${count} 次` : '未出现该事件',
+        });
+      }
+      for (const forbidden of verify.events.exclude ?? []) {
+        const count = counts.get(forbidden) ?? 0;
+        checks.push({
+          name: `eventNot:${forbidden}`,
+          passed: count === 0,
+          detail: count === 0 ? '未出现' : `不应出现但出现 ${count} 次`,
+        });
+      }
+      for (const [type, min] of Object.entries(verify.events.minCounts ?? {})) {
+        const count = counts.get(type) ?? 0;
+        checks.push({
+          name: `eventMin:${type}:${min}`,
+          passed: count >= min,
+          detail: `实际 ${count} 次（期望 ≥ ${min}）`,
+        });
+      }
     }
     if (checks.length === 0) {
       checks.push({ name: 'outcome', passed: outcome === 'completed', detail: `outcome=${outcome}` });

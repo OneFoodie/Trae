@@ -65,7 +65,13 @@ export interface RunTaskOptions {
   images?: readonly ModelImagePart[];
 }
 
-export type RunOutcome = 'completed' | 'max_steps' | 'aborted' | 'error' | 'stalled';
+export type RunOutcome =
+  | 'completed'
+  | 'max_steps'
+  | 'aborted'
+  | 'error'
+  | 'stalled'
+  | 'verification_failed';
 
 export interface RunTaskResult {
   outcome: RunOutcome;

@@ -30,7 +30,9 @@ import {
   type AskUserHandler,
   type QuotaLimits,
   type RunTaskResult,
+  type RunWorkflowInput,
   type SearchStackOptions,
+  type WorkflowToolResult,
 } from '@loom/runtime';
 import { probeSandboxCapabilities } from '@loom/sandbox';
 import type { AccessMode, AnyLoomEvent, ModelImagePart, ModelProvider, ProviderStatus } from '@loom/protocol';
@@ -85,6 +87,7 @@ import { handleSessionRoutes } from './interfaces/http/routes/session-routes.ts'
 import { handleSettingsRoutes } from './interfaces/http/routes/settings-routes.ts';
 import { handleTaskRoutes } from './interfaces/http/routes/task-routes.ts';
 import { handleTerminalRoutes } from './interfaces/http/routes/terminal-routes.ts';
+import { handleWorkflowRoutes } from './interfaces/http/routes/workflow-routes.ts';
 import { handleWorkspaceRoutes } from './interfaces/http/routes/workspace-routes.ts';
 import { handleFsRoutes } from './interfaces/http/routes/fs-routes.ts';
 
@@ -1575,6 +1578,21 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
     forkSession: (input) => forkCurrentSession(input),
     stopTask: (target) => stopTask(target),
     listTasks: () => [...tasks.values()].sort((a, b) => b.startedAt - a.startedAt),
+    startWorkflow: (input: RunWorkflowInput) => {
+      const rt = requireRuntime();
+      const runId =
+        input.runId?.trim() || `wf-ui-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+      const completion: Promise<WorkflowToolResult> = rt
+        .runWorkflow({ ...input, runId })
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          return { ok: false, summary: `工作流执行失败：${message}`, runId, error: message };
+        });
+      return { runId, completion };
+    },
+    controlWorkflow: (input) => requireRuntime().controlWorkflow(input),
+    listWorkflows: () => requireRuntime().listWorkflows(),
+    getWorkflowRun: (runId) => requireRuntime().getWorkflowRun(runId),
     compactContext: async () => {
       const sid = sessionId;
       const entry = sessionRuntimes.get(sid);
@@ -1658,6 +1676,7 @@ export async function startUiServer(options: StartUiServerOptions = {}): Promise
       handleSessionRoutes,
       handleSettingsRoutes,
       handleTerminalRoutes,
+      handleWorkflowRoutes,
       handleTaskRoutes,
     ];
     for (const handler of routes) {

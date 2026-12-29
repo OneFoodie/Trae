@@ -38,6 +38,8 @@ export interface SpawnAgentInput {
   mode?: 'readonly' | 'general';
   /** F-21 子代理类型：explorer/reviewer 只读，editor/general 可写。 */
   kind?: SubagentKind;
+  /** 影子仓库归因标签（工作流节点执行时用于按节点回退文件）。 */
+  patchTags?: string[];
 }
 
 export interface AskUserInput {
@@ -78,6 +80,56 @@ export interface ToolContext {
   toolCallId?: string;
   signal?: AbortSignal;
   setTodo?: (items: TodoItem[]) => void;
+  /** 影子仓库归因标签：工作流节点执行时注入，用于按节点精确回退文件。 */
+  patchTags?: readonly string[];
+  /** 工作流编排回调（由运行时注入）。 */
+  runWorkflow?: (input: RunWorkflowInput) => Promise<WorkflowToolResult>;
+  workflowControl?: (input: WorkflowControlInput) => Promise<WorkflowToolResult>;
+}
+
+export interface RunWorkflowInput {
+  definition: unknown;
+  inputs?: Record<string, unknown>;
+  runId?: string;
+}
+
+export type WorkflowControlAction =
+  | 'pause'
+  | 'resume'
+  | 'cancel'
+  | 'skip'
+  | 'retry'
+  | 'rewind'
+  | 'restore'
+  | 'fork';
+
+export interface WorkflowControlInput {
+  runId: string;
+  action: WorkflowControlAction;
+  nodeId?: string;
+  toNode?: string;
+  fromNode?: string;
+  rerunTarget?: boolean;
+  overrides?: Record<string, unknown>;
+  autoResume?: boolean;
+  files?: 'subtree' | 'snapshot' | 'none';
+  snapshotSeq?: number;
+  newRunId?: string;
+  reason?: string;
+  feedback?: string;
+}
+
+export interface WorkflowToolResult {
+  ok: boolean;
+  summary: string;
+  runId?: string;
+  newRunId?: string;
+  status?: string;
+  output?: string;
+  error?: string;
+  files?: string[];
+  conflicts?: string[];
+  nodeIds?: string[];
 }
 
 /** 技能目录条目（名称 + 触发描述），用于上下文渐进披露。 */

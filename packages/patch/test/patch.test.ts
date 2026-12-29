@@ -264,3 +264,127 @@ test('applyPatch 任一文件语法错误则整批不落盘', async () => {
     assert.equal(await fs.readFile(a, 'utf8'), 'export const a = 1;\n');
   });
 });
+
+test('影子归因：按 tag 查找检查点、预演并按子集精确回退且保留其他节点改动', async () => {
+  await withTempRepo(async (root) => {
+    await fs.mkdir(path.join(root, 'src'), { recursive: true });
+    const a = path.join(root, 'src', 'a.ts');
+    const b = path.join(root, 'src', 'b.ts');
+    await fs.writeFile(a, 'export const a = 1;\n', 'utf8');
+    await fs.writeFile(b, 'export const b = 1;\n', 'utf8');
+    const engine = new PatchEngine(new WorkspaceFS(root), { validateSyntax: false });
+    await engine.editFile('src/a.ts', [{ oldText: 'a = 1', newText: 'a = 2' }], {
+      toolCallId: 'e1',
+      tags: ['r1:n1:1', 'r1:n1'],
+      label: 'node1 attempt1',
+    });
+    await engine.editFile('src/b.ts', [{ oldText: 'b = 1', newText: 'b = 2' }], {
+      toolCallId: 'e2',
+      tags: ['r1:n2:1', 'r1:n2'],
+    });
+    await engine.editFile('src/a.ts', [{ oldText: 'a = 2', newText: 'a = 3' }], {
+      toolCallId: 'e3',
+      tags: ['r1:n1:2', 'r1:n1'],
+    });
+    const node1Ids = engine.findByTag('r1:n1');
+    assert.equal(node1Ids.length, 2);
+    const preview = engine.previewUndo(node1Ids);
+    assert.equal(preview.ok, true);
+    assert.deepEqual(preview.files, ['src/a.ts']);
+    assert.equal(preview.checkpoints, 2);
+
+    const undone = engine.undoSet(node1Ids);
+    assert.equal(undone.ok, true);
+    assert.deepEqual(undone.restored, ['src/a.ts']);
+    assert.equal(await fs.readFile(a, 'utf8'), 'export const a = 1;\n');
+    assert.equal(await fs.readFile(b, 'utf8'), 'export const b = 2;\n');
+    assert.deepEqual(engine.findByTag('r1:n1'), []);
+    assert.equal(engine.findByTag('r1:n2').length, 1);
+  });
+});
+
+test('影子子集撤销：任一文件被用户手改则整批原子失败，不写入任何文件', async () => {
+  await withTempRepo(async (root) => {
+    await fs.mkdir(path.join(root, 'src'), { recursive: true });
+    const a = path.join(root, 'src', 'a.ts');
+    const b = path.join(root, 'src', 'b.ts');
+    await fs.writeFile(a, 'export const a = 1;\n', 'utf8');
+    await fs.writeFile(b, 'export const b = 1;\n', 'utf8');
+    const engine = new PatchEngine(new WorkspaceFS(root), { validateSyntax: false });
+    await engine.editFile('src/a.ts', [{ oldText: 'a = 1', newText: 'a = 2' }], {
+      toolCallId: 'e1',
+      tags: ['r1:n1'],
+    });
+    await engine.editFile('src/b.ts', [{ oldText: 'b = 1', newText: 'b = 2' }], {
+      toolCallId: 'e2',
+      tags: ['r1:n2'],
+    });
+    await fs.writeFile(b, 'export const b = 999;\n', 'utf8');
+    const ids = [...engine.findByTag('r1:n1'), ...engine.findByTag('r1:n2')];
+    const preview = engine.previewUndo(ids);
+    assert.equal(preview.ok, false);
+    assert.deepEqual(preview.conflicts, ['src/b.ts']);
+
+    const failed = engine.undoSet(ids);
+    assert.equal(failed.ok, false);
+    assert.deepEqual(failed.restored, []);
+    assert.deepEqual(failed.conflicts, ['src/b.ts']);
+    assert.equal(await fs.readFile(a, 'utf8'), 'export const a = 2;\n');
+    assert.equal(await fs.readFile(b, 'utf8'), 'export const b = 999;\n');
+    // 检查点未被消耗，单独撤销未冲突节点仍可成功。
+    const single = engine.undoSet(engine.findByTag('r1:n1'));
+    assert.equal(single.ok, true);
+    assert.equal(await fs.readFile(a, 'utf8'), 'export const a = 1;\n');
+    assert.equal(await fs.readFile(b, 'utf8'), 'export const b = 999;\n');
+  });
+});
+
+test('影子快照：snapshotAt/restoreSnapshot 恢复指定序号状态并丢弃之后检查点', async () => {
+  await withTempRepo(async (root) => {
+    await fs.mkdir(path.join(root, 'src'), { recursive: true });
+    const a = path.join(root, 'src', 'a.ts');
+    const b = path.join(root, 'src', 'b.ts');
+    await fs.writeFile(a, 'export const a = 1;\n', 'utf8');
+    await fs.writeFile(b, 'export const b = 1;\n', 'utf8');
+    const engine = new PatchEngine(new WorkspaceFS(root), { validateSyntax: false });
+    assert.equal(engine.currentSnapshotSeq(), 0);
+    await engine.editFile('src/a.ts', [{ oldText: 'a = 1', newText: 'a = 2' }], {
+      toolCallId: 'e1',
+      tags: ['r1:n1'],
+    });
+    const seq = engine.currentSnapshotSeq();
+    assert.equal(seq, 1);
+    await engine.editFile('src/b.ts', [{ oldText: 'b = 1', newText: 'b = 2' }], {
+      toolCallId: 'e2',
+      tags: ['r1:n2'],
+    });
+    await engine.editFile('src/a.ts', [{ oldText: 'a = 2', newText: 'a = 3' }], {
+      toolCallId: 'e3',
+      tags: ['r1:n2'],
+    });
+    const snapshot = engine.snapshotAt(seq);
+    assert.deepEqual(
+      snapshot.files.map((file) => file.path),
+      ['src/a.ts', 'src/b.ts'],
+    );
+
+    const restored = engine.restoreSnapshot(seq);
+    assert.equal(restored.ok, true);
+    assert.deepEqual(restored.restored, ['src/a.ts', 'src/b.ts']);
+    assert.equal(await fs.readFile(a, 'utf8'), 'export const a = 2;\n');
+    assert.equal(await fs.readFile(b, 'utf8'), 'export const b = 1;\n');
+    assert.equal(engine.currentSnapshotSeq(), seq);
+
+    // 用户手改后恢复快照：冲突且整批不落盘。
+    await engine.editFile('src/a.ts', [{ oldText: 'a = 2', newText: 'a = 3' }], {
+      toolCallId: 'e4',
+      tags: ['r1:n3'],
+    });
+    await fs.writeFile(a, 'export const a = 777;\n', 'utf8');
+    const conflict = engine.restoreSnapshot(seq);
+    assert.equal(conflict.ok, false);
+    assert.deepEqual(conflict.conflicts, ['src/a.ts']);
+    assert.equal(await fs.readFile(a, 'utf8'), 'export const a = 777;\n');
+    assert.equal(await fs.readFile(b, 'utf8'), 'export const b = 1;\n');
+  });
+});

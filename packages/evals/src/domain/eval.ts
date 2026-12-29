@@ -1,5 +1,10 @@
 import type { MockTurn } from '@loom/gateway';
-import type { AnyLoomEvent, ModelProvider } from '@loom/protocol';
+import type {
+  AnyLoomEvent,
+  ContextStrategy,
+  ModelProvider,
+  VerifyPolicyConfig,
+} from '@loom/protocol';
 
 export type EvalCategory = 'bugfix' | 'feature' | 'refactor' | 'negative';
 
@@ -9,6 +14,12 @@ export interface EvalVerify {
   unchangedFiles?: string[];
   expectNoEdits?: boolean;
   command?: { command: string; expectExitCode?: number };
+  /** 事件流检查：验证 harness 关键轨迹（如 workflow.* / verify.* / context.elided）是否出现。 */
+  events?: {
+    include?: string[];
+    exclude?: string[];
+    minCounts?: Record<string, number>;
+  };
 }
 
 export interface EvalCase {
@@ -18,6 +29,8 @@ export interface EvalCase {
   prompt: string;
   initialFiles: Record<string, string>;
   mockScript?: MockTurn[];
+  /** 用例级验证门配置（diagnostics/todo/critic 回灌修复轮）。 */
+  verifyPolicy?: VerifyPolicyConfig;
   verify: EvalVerify;
 }
 
@@ -68,6 +81,12 @@ export interface RunCaseOptions {
   keepWorkspace?: boolean;
   /** Prompt 契约版本（用于 Prompt 回归/灰度对比）。 */
   promptVersion?: string;
+  /** 上下文策略（T0~T4，用于 harness 消融对比）。 */
+  contextStrategy?: ContextStrategy;
+  /** 覆盖上下文窗口 token 上限（小窗口消融用）。 */
+  contextLimitTokens?: number;
+  /** 是否启用自动检索注入（关闭后可单独观察上下文压缩/省略效果）。 */
+  retrieval?: boolean;
 }
 
 /** F-22 会话 trace 回放评测结果。 */

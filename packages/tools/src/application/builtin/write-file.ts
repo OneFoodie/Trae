@@ -29,7 +29,10 @@ export const writeFileTool: ToolDef = {
     const { change, created } = await ctx.patch.writeFile(
       String(input.path ?? ''),
       String(input.content ?? ''),
-      { toolCallId: ctx.toolCallId },
+      {
+        toolCallId: ctx.toolCallId,
+        ...(ctx.patchTags && ctx.patchTags.length > 0 ? { tags: [...ctx.patchTags] } : {}),
+      },
     );
     const added = change.hunks.reduce(
       (sum, hunk) => sum + hunk.lines.filter((line) => line.kind === 'add').length,

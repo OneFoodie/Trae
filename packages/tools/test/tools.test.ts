@@ -58,7 +58,7 @@ test('registry 按注册顺序输出 tools 并校验 schema', () => {
   const registry = createBuiltinRegistry();
   assert.deepEqual(
     registry.all().map((t) => t.name),
-    ['read_file', 'list_dir', 'grep', 'run_command', 'task_todo', 'read_artifact', 'edit_file', 'apply_patch', 'search_code', 'spawn_agent', 'glob', 'write_file', 'ask_user', 'fetch_url', 'tool_search', 'mcp_call', 'skill', 'delete_file', 'web_search'],
+    ['read_file', 'list_dir', 'grep', 'run_command', 'task_todo', 'read_artifact', 'edit_file', 'apply_patch', 'search_code', 'spawn_agent', 'glob', 'write_file', 'ask_user', 'fetch_url', 'tool_search', 'mcp_call', 'skill', 'delete_file', 'web_search', 'run_workflow', 'workflow_control'],
   );
   const missing = registry.validate('read_file', {});
   assert.equal(missing.ok, false);
@@ -658,6 +658,83 @@ test('task_todo 校验状态并回调更新计划', async () => {
     const bad = await registry.execute('task_todo', { items: [{ text: 'x', status: 'bogus' }] }, ctx);
     assert.equal(bad.ok, false);
     assert.match(bad.summary, /status 非法/);
+  });
+});
+
+test('run_workflow / workflow_control 工具：校验参数、转换字段并回调运行时', async () => {
+  await setup(async (ctx) => {
+    const registry = createBuiltinRegistry();
+    const runCalls: unknown[] = [];
+    const controlCalls: unknown[] = [];
+    const withCallbacks: ToolContext = {
+      ...ctx,
+      runWorkflow: async (input) => {
+        runCalls.push(input);
+        return {
+          ok: true,
+          summary: '工作流 wf-1 成功',
+          runId: 'wf-1',
+          status: 'succeeded',
+          output: '节点结论',
+        };
+      },
+      workflowControl: async (input) => {
+        controlCalls.push(input);
+        return { ok: true, summary: '控制操作 rewind 成功', runId: input.runId, status: 'succeeded' };
+      },
+    };
+    const missing = registry.validate('run_workflow', {});
+    assert.equal(missing.ok, false);
+    assert.match(missing.ok === false ? missing.error : '', /缺少必填字段/);
+    const badAction = await registry.execute(
+      'workflow_control',
+      { run_id: 'wf-1', action: 'explode' },
+      withCallbacks,
+    );
+    assert.equal(badAction.ok, false);
+
+    const ran = await registry.execute(
+      'run_workflow',
+      { definition: { id: 'w', nodes: [{ id: 'a', type: 'agent', task: 'x' }] }, inputs: { k: 1 }, run_id: 'wf-1' },
+      withCallbacks,
+    );
+    assert.equal(ran.ok, true);
+    assert.match(ran.summary, /wf-1/);
+    assert.deepEqual(runCalls, [
+      {
+        definition: { id: 'w', nodes: [{ id: 'a', type: 'agent', task: 'x' }] },
+        inputs: { k: 1 },
+        runId: 'wf-1',
+      },
+    ]);
+
+    const controlled = await registry.execute(
+      'workflow_control',
+      {
+        run_id: 'wf-1',
+        action: 'rewind',
+        to_node: 'a',
+        rerun_target: false,
+        files: 'snapshot',
+        snapshot_seq: 3,
+        auto_resume: false,
+        overrides: { k: 2 },
+      },
+      withCallbacks,
+    );
+    assert.equal(controlled.ok, true);
+    assert.deepEqual(controlCalls, [
+      {
+        runId: 'wf-1',
+        action: 'rewind',
+        toNode: 'a',
+        rerunTarget: false,
+        overrides: { k: 2 },
+        autoResume: false,
+        files: 'snapshot',
+        snapshotSeq: 3,
+      },
+    ]);
   });
 });
 

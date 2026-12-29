@@ -58,6 +58,7 @@ export const spawnAgentTool: ToolDef = {
       ...(kind ? { kind } : {}),
       ...(paths && paths.length > 0 ? { paths } : {}),
       ...(maxSteps !== undefined ? { maxSteps } : {}),
+      ...(ctx.patchTags && ctx.patchTags.length > 0 ? { patchTags: [...ctx.patchTags] } : {}),
     });
   },
 };

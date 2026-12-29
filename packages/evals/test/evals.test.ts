@@ -121,9 +121,61 @@ test('F-22 故障注入评测集 evals/cases/fault-suite.json 全部通过', asy
     cases: EvalCase[];
   };
   const result = await runSuite(parsed.name, parsed.cases);
-  assert.equal(result.summary.total, 2);
-  assert.equal(result.summary.passed, 2);
+  assert.equal(result.summary.total, 3);
+  assert.equal(result.summary.passed, 3);
   assert.equal(result.summary.passRate, 1);
+});
+
+test('harness 评测集 evals/cases/harness-suite.json：上下文消融与工作流用例全部通过', async () => {
+  const file = new URL('../../../evals/cases/harness-suite.json', import.meta.url);
+  const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as {
+    name: string;
+    cases: EvalCase[];
+  };
+  assert.equal(parsed.cases.length, 5);
+  assert.ok(parsed.cases.some((item) => item.id === 'harness-workflow-agent-edit'));
+  assert.ok(parsed.cases.some((item) => item.id === 'harness-workflow-rewind-control'));
+  assert.ok(parsed.cases.some((item) => item.id === 'harness-workflow-auto-rollback'));
+  const result = await runSuite(parsed.name, parsed.cases);
+  assert.equal(result.summary.total, 5);
+  assert.equal(result.summary.passed, 5);
+  assert.equal(result.summary.passRate, 1);
+  // 工作流用例应产生事件轨迹校验通过，并覆盖 work/rollback/control 路径。
+  const rewindCase = result.cases.find((item) => item.id === 'harness-workflow-rewind-control');
+  assert.ok(rewindCase?.checks.some((check) => check.name === 'eventMin:workflow.node:4' && check.passed));
+  const rollbackCase = result.cases.find((item) => item.id === 'harness-workflow-auto-rollback');
+  assert.ok(rollbackCase?.checks.some((check) => check.name === 'eventMin:workflow.rollback:1' && check.passed));
+
+  // 同一 harness 用例在小窗口 + staged 上下文策略下仍应通过（消融对比基线）。
+  const staged = await runSuite(parsed.name, parsed.cases, {
+    contextStrategy: 'staged',
+    contextLimitTokens: 2000,
+    retrieval: false,
+  });
+  assert.equal(staged.summary.passed, 5);
+});
+
+test('eval 事件轨迹校验：缺少期望事件或出现禁止事件时用例判失败', async () => {
+  const missing = await runCase({
+    ...fixCase,
+    id: 'event-missing',
+    verify: {
+      events: { include: ['workflow.started'], minCounts: { 'workflow.node': 1 } },
+    },
+  });
+  assert.equal(missing.passed, false);
+  assert.ok(missing.checks.some((check) => check.name === 'event:workflow.started' && !check.passed));
+  assert.ok(missing.checks.some((check) => check.name === 'eventMin:workflow.node:1' && !check.passed));
+
+  const forbidden = await runCase({
+    ...fixCase,
+    id: 'event-forbidden',
+    verify: {
+      events: { exclude: ['tool.call'] },
+    },
+  });
+  assert.equal(forbidden.passed, false);
+  assert.ok(forbidden.checks.some((check) => check.name === 'eventNot:tool.call' && !check.passed));
 });
 
 test('F-22 会话 trace 回放评测：校验序号/工具配对/回合收敛并识别故障', async () => {

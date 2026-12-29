@@ -1,4 +1,9 @@
-import type { ModelMessage, ModelProvider } from '@loom/protocol';
+import type {
+  ContextPolicyConfig,
+  ModelMessage,
+  ModelProvider,
+  VerifyPolicyConfig,
+} from '@loom/protocol';
 import { isSensitivePath } from '@loom/protocol';
 import { ContextEngine, type StructuredSummarizer } from '@loom/context';
 import { PatchEngine, type UndoAllResult, type UndoResult } from '@loom/patch';
@@ -15,10 +20,12 @@ import {
   type McpServerConfig,
   type ToolRegistry,
 } from '@loom/tools';
+import path from 'node:path';
 import type { CheckpointStore } from '../domain/checkpoint.ts';
 import type { PolicyMode } from '../domain/policy.ts';
 import type { EventStore, RuntimeEventBus } from '../domain/ports.ts';
 import type { QuotaLimits } from '../domain/quota.ts';
+import type { WorkflowEventStore } from '../domain/harness/workflow/state.ts';
 import type {
   ApprovalHandler,
   AskUserHandler,
@@ -32,6 +39,7 @@ import { FileCheckpointStore } from '../infrastructure/checkpoint-store.ts';
 import { EventBus } from '../infrastructure/event-bus.ts';
 import { JsonlEventStore } from '../infrastructure/event-store.ts';
 import { createTraceRecorder } from '../infrastructure/trace.ts';
+import { WorkflowStore } from '../infrastructure/workflow-store.ts';
 import { loadGlobalSkillsFromRoots } from '../infrastructure/global-skills.ts';
 
 const DENY_APPROVAL: ApprovalHandler = async () => false;
@@ -99,6 +107,12 @@ export interface AgentRuntimeOptions {
   getAccessMode?: () => import('@loom/protocol').AccessMode;
   /** 自动审批（AI 审核）回调。 */
   reviewApproval?: import('../application/contracts.ts').ApprovalReviewer;
+  /** 上下文策略（省略/外存/摘要，T0~T4）；缺省 summarize。 */
+  contextPolicy?: ContextPolicyConfig;
+  /** 验证门配置（todo / critic / diagnostics 三路合并与修复轮上限）。 */
+  verifyPolicy?: VerifyPolicyConfig;
+  /** 工作流事件溯源存储（缺省 .loom/runs）。 */
+  workflowStore?: WorkflowEventStore;
 }
 
 /** 组合根：把应用层端口解析为默认基础设施适配器。 */
@@ -174,6 +188,9 @@ export function resolveRuntimeDeps(opts: AgentRuntimeOptions): AgentRuntimeDeps 
     ...(globalSkills.length > 0 ? { globalSkills } : {}),
     ...(opts.getAccessMode ? { getAccessMode: opts.getAccessMode } : {}),
     ...(opts.reviewApproval ? { reviewApproval: opts.reviewApproval } : {}),
+    ...(opts.contextPolicy ? { contextPolicy: opts.contextPolicy } : {}),
+    ...(opts.verifyPolicy ? { verifyPolicy: opts.verifyPolicy } : {}),
+    workflowStore: opts.workflowStore ?? new WorkflowStore(path.join(opts.workspaceRoot, '.loom', 'runs')),
   };
 }
 

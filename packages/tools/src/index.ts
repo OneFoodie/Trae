@@ -18,6 +18,8 @@ import { mcpCallTool } from './application/builtin/mcp-call.ts';
 import { skillTool } from './application/builtin/skill.ts';
 import { deleteFileTool } from './application/builtin/delete-file.ts';
 import { webSearchTool } from './application/builtin/web-search.ts';
+import { runWorkflowTool } from './application/builtin/run-workflow.ts';
+import { workflowControlTool } from './application/builtin/workflow-control.ts';
 
 export * from './domain/tool.ts';
 export * from './domain/registry.ts';
@@ -42,6 +44,8 @@ export {
   skillTool,
   deleteFileTool,
   webSearchTool,
+  runWorkflowTool,
+  workflowControlTool,
 };
 
 /** 内置工具集：注册顺序固定，新增工具追加到末尾，保证 prompt 前缀稳定。 */
@@ -65,5 +69,7 @@ export function createBuiltinRegistry(): ToolRegistry {
     .registerDeferred(mcpCallTool)
     .register(skillTool)
     .registerDeferred(deleteFileTool)
-    .registerDeferred(webSearchTool);
+    .registerDeferred(webSearchTool)
+    .register(runWorkflowTool)
+    .register(workflowControlTool);
 }

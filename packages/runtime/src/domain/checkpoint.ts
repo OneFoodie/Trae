@@ -1,6 +1,13 @@
 import type { ModelMessage, TodoItem, Usage } from '@loom/protocol';
 
-export type CheckpointStatus = 'running' | 'completed' | 'aborted' | 'error' | 'max_steps' | 'stalled';
+export type CheckpointStatus =
+  | 'running'
+  | 'completed'
+  | 'aborted'
+  | 'error'
+  | 'max_steps'
+  | 'stalled'
+  | 'verification_failed';
 
 export interface PendingToolCall {
   callId: string;

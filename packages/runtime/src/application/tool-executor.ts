@@ -36,6 +36,8 @@ export interface ToolExecutionHost {
     reason: string;
   }) => Promise<boolean | { approved: boolean; remember?: boolean }>;
   approvalRemember: Map<string, boolean>;
+  /** 当前审批作用域标识（attempt/generation 维度），使旧审批不跨代复用。 */
+  getApprovalAttemptId?: () => string;
   getAccessMode?: () => AccessMode;
   reviewApproval?: ApprovalReviewer;
   artifactThresholdBytes: number;
@@ -143,6 +145,11 @@ export class ToolExecutionService {
     const serial: Array<{ call: ToolCall; def: ToolDef }> = [];
     const execCall = (call: ToolCall) =>
       host.registry.execute(call.tool, call.input, { ...toolCtx, toolCallId: call.callId });
+    const approvalKeyOf = (call: ToolCall): string => {
+      const base = approvalKey(call);
+      const attemptId = host.getApprovalAttemptId?.();
+      return attemptId ? `${attemptId}:${base}` : base;
+    };
 
     for (const call of calls) {
       const def = host.registry.get(call.tool);
@@ -218,7 +225,7 @@ export class ToolExecutionService {
           continue;
         }
         if (reviewed !== 'approve') {
-          const key = approvalKey(call);
+          const key = approvalKeyOf(call);
           const remembered = host.approvalRemember.get(key);
           if (remembered === undefined) {
             host.setState('awaiting_approval');
